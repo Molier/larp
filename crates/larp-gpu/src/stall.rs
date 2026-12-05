@@ -271,9 +271,18 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
-                    }
+                    // Dump every thread's stack at the *first* report, not
+                    // just the second: the title's own watchdog can end the
+                    // process once its heartbeat has not moved for about
+                    // 30 s (`larp_loader::hooks::HEARTBEAT`), which is
+                    // sooner than a second report at `3 * LARP_STALL_S`
+                    // (60 s by default) ever fires. A run on 2026-12-05
+                    // stalled at frame 23380 and was killed by the
+                    // watchdog ~11 s after this first report, before any
+                    // stack was ever dumped. `stacks` only dumps once
+                    // (`DONE`), so this costs nothing extra on a stall
+                    // that later resolves on its own.
+                    stacks(&format!("no frame begun for {s} s (report {said})"));
                 }
             }
         });
@@ -290,10 +299,13 @@ pub(crate) fn stacks_with(dump: fn()) {
 }
 
 /// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `LARP_STALL_S` without a frame: a
-/// title that has stopped for good says nothing else, and no debugger
-/// attaches from outside under Proton. `LARP_STACKS` (diagnostics
+/// stall (at a lock of ours, the title's, or in the system). Dumped at the
+/// *first* report of a stall (`LARP_STALL_S`, 20 s by default), because a
+/// title stopped for good says nothing else and no debugger attaches from
+/// outside under Proton, *and* because the title's own watchdog can end
+/// the process itself about 30 s after it stops advancing
+/// (`larp_loader::hooks::HEARTBEAT`) - sooner than a would-be second report
+/// at `3 * LARP_STALL_S` (60 s) ever fires. `LARP_STACKS` (diagnostics
 /// builds) prints them at set times instead.
 fn stacks(why: &str) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
