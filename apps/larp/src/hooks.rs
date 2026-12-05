@@ -1745,11 +1745,11 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     }
 }
 
-/// \`frame_settings_mgr_apply\` and \`frame_settings_mgr_update\` as they were.
+/// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.
 static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "diagnostics")]
 static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
-/// \`frame_settings_mgr_needs_update\` as they were.
+/// `frame_settings_mgr_needs_update` as they were.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 
 /// The retail executable whose UI render-target pool is sized for 4K only.
@@ -1770,13 +1770,13 @@ fn retail_ui_pool_size(width: u32, height: u32) -> Option<u32> {
     }
 }
 
-/// Replaces one \`mov reg, imm32\` pool-size instruction. The current bytes
+/// Replaces one `mov reg, imm32` pool-size instruction. The current bytes
 /// must still be this build's opcode and one of the known stock/patched
 /// values, so repeated resolution changes can safely move in either
 /// direction without accepting an unrelated code modification.
 fn patch_retail_ui_pool_instruction(base: usize, rva: usize, opcode: u8, stock: u32, value: u32) -> Result<(), String> {
     // SAFETY: this RVA belongs to the exact, hash-checked image and is
-    // mapped at \`base\`; the instruction is read before being patched.
+    // mapped at `base`; the instruction is read before being patched.
     let current = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 5) };
     if current[0] != opcode {
         return Err(format!("unexpected opcode {:02X}", current[0]));
@@ -1842,8 +1842,8 @@ fn retail_resolution_settings(settings: usize) {
     tracing::debug!("resolution workaround: UI layout 3840x2160, pool sizes {series_s:#x}/{series_x:#x} for {width}x{height}");
 }
 
-/// In place of \`frame_settings_mgr_apply(manager, settings, flag)\`: the
-/// layer's settings go into the block (\`larp_hle::settings\`), the retail
+/// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
+/// layer's settings go into the block (`larp_hle::settings`), the retail
 /// UI workaround follows the selected output size, then the function applies it.
 extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
