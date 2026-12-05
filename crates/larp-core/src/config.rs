@@ -11,8 +11,8 @@ use crate::policy::ensure_outside_repo;
 pub struct Config {
     /// The user's dump of the title (`LARP_GAME_DIR`).
     pub game_dir: Option<PathBuf>,
-    /// Root for all derived data (`LARP_CACHE_DIR`). Always outside the
-    /// repository.
+    /// Root for all derived data (`LARP_CACHE_DIR`). Outside the repository,
+    /// or in a directory of it that ignores itself.
     pub cache_dir: PathBuf,
     /// What titles write and must keep, persistent local storage
     /// (`LARP_DATA_DIR`). Never inside the cache, which may be deleted at
@@ -29,12 +29,12 @@ impl Config {
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
     }
 
-    /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
+    /// Returns `<cache>/<sub>`, creating it, after checking that git cannot pick it up.
     pub fn cache_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.cache_dir, sub)
     }
 
-    /// Returns `<data>/<sub>`, creating it, after checking that it is outside the source tree.
+    /// Returns `<data>/<sub>`, creating it, after checking that git cannot pick it up.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }

@@ -340,6 +340,33 @@ fi
 
 mkdir -p "$HERE/cache/mesa" "$HERE/data" "$HERE/logs" "$HERE/prefix"
 
+# Run from a source checkout, keep what lands in it out of git without naming
+# any of it in the repository: each directory written here ignores itself (the
+# form larp.exe accepts for cache and data), and a game dump placed inside the
+# checkout goes into the clone's own exclude file, which is never committed.
+if [ -f "$HERE/.larp-root" ]; then
+  for d in cache data logs prefix; do
+    [ -e "$HERE/$d/.gitignore" ] || printf '*\n' > "$HERE/$d/.gitignore"
+  done
+  GAME_REAL="$(realpath "$GAME_DIR")"
+  if command -v git >/dev/null 2>&1 \
+      && GIT_TOP="$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null)" \
+      && [ "${GAME_REAL#"$GIT_TOP"/}" != "$GAME_REAL" ] \
+      && ! git -C "$GIT_TOP" check-ignore -q "$GAME_REAL"; then
+    GIT_EXCLUDE="$(cd "$GIT_TOP" && realpath -m "$(git rev-parse --git-path info/exclude)")"
+    {
+      mkdir -p "$(dirname "$GIT_EXCLUDE")"
+      if [ -s "$GIT_EXCLUDE" ] && [ -n "$(tail -c 1 "$GIT_EXCLUDE")" ]; then printf '\n' >> "$GIT_EXCLUDE"; fi
+      printf '/%s/\n' "$(printf '%s' "${GAME_REAL#"$GIT_TOP"/}" | sed 's/[][\\*?]/\\&/g')" >> "$GIT_EXCLUDE"
+    } 2>/dev/null || true
+    if git -C "$GIT_TOP" check-ignore -q "$GAME_REAL"; then
+      echo "note: added $GAME_REAL to $GIT_EXCLUDE so git ignores the game files" >&2
+    else
+      echo "warning: $GAME_REAL is inside this checkout and git does not ignore it; do not commit it" >&2
+    fi
+  fi
+fi
+
 CONSOLE="${CONSOLE:-series-x}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 if [ -f "$HERE/logs/play.log" ] && [ ! -L "$HERE/logs/play.log" ]; then

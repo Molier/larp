@@ -51,7 +51,7 @@ pub struct BindReport {
 
 /// Writes the prepared copy into `dir` and maps it with the Windows loader.
 ///
-/// `dir` receives derived game data, so it must be outside the repository.
+/// `dir` receives derived game data, so it must be where git cannot pick it up.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     larp_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;

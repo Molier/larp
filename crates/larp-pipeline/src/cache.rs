@@ -31,7 +31,7 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Opens (creating) a cache at `root`. Refuses locations inside the repo.
+    /// Opens (creating) a cache at `root`. Refuses locations the repo would pick up.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;

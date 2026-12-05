@@ -47,6 +47,8 @@ Copy `launch-linux.sh` (and your freshly built `larp.exe` into `bin/larp.exe`) i
 GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
 ```
 
+Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `data/`, `logs/` and `prefix/` each get a `.gitignore` holding only `*`, and a game directory placed inside the checkout is added to the clone's own `.git/info/exclude`. `larp.exe` refuses to write game-derived data into any other existing directory of the checkout; point `LARP_CACHE_DIR` or `LARP_DATA_DIR` outside it, at a directory that does not exist yet (it is created with that `.gitignore`), or at one that already holds it.
+
 ### AMD RADV `vkd3d-proton` Patches
 
 For AMD GPUs on Mesa RADV, apply the two patches in `patches/` to `vkd3d-proton` and its `subprojects/dxil-spirv` submodule and place the resulting 64-bit `d3d12.dll` and `d3d12core.dll` in `vkd3d-proton/` next to `launch-linux.sh`:

@@ -1,7 +1,7 @@
 //! `larp`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! the user's cache directory (never where the repository would pick it up).
 
 mod advisor;
 mod agility;
@@ -261,7 +261,7 @@ fn show_config() -> Result<()> {
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
     for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
-        if let Err(e) = larp_core::ensure_outside_repo(p) {
+        if let Err(e) = larp_core::check_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
     }

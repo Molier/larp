@@ -1,5 +1,7 @@
 This marker file identifies the root of the larp source tree.
 
 Tools refuse to write game-derived output (caches, converted assets, prepared
-images, logs containing game data) anywhere below a directory that contains
-this file.
+images, logs containing game data) below a directory that contains this file,
+unless git cannot pick it up there: a directory holding a .gitignore with only
+`*` is accepted, and a top-level directory that does not exist yet is created
+with one.
