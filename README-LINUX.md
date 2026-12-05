@@ -26,10 +26,10 @@ Requirements:
   `dxc` is found and no precompiled assets exist, `build.sh` downloads DXC 1.10.2611
   into `./deps/dxc` on the first build and uses it from then on. Set `DXC=/path/to/dxc`,
   `SHADER_REPLACE_DIR=/path/to/shader-replace`, or `DXC_FETCH=0` to override.
-- A native x64 `d3dcompiler_47.dll` for host ray tracing. If missing, `build.sh`
-  extracts it from the official `Microsoft.Windows.SDK.CPP` NuGet package into
-  `./deps/d3dcompiler_47.dll` (set `D3DCOMPILER_FETCH=0` to disable, or
-  `D3DCOMPILER_DIR=/path/to/dir` to change the destination).
+- Optional: a native x64 `d3dcompiler_47.dll` for host ray tracing under Wine, in `bin/`
+  or `./deps/`. `D3DCOMPILER_ACCEPT_LICENSE=1 ./build.sh` extracts it from the official
+  `Microsoft.Windows.SDK.CPP` NuGet package into `./deps/d3dcompiler_47.dll`
+  (`D3DCOMPILER_DIR=/path/to/dir` changes the destination); see below for the licence.
 
 Build release binary:
 
@@ -57,20 +57,22 @@ Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `
 
 ### Native `d3dcompiler_47.dll` (host ray tracing)
 
-`larp.exe` compiles three small host ray-tracing compute shaders through `d3dcompiler_47.dll`. Wine's builtin copy is backed by `libvkd3d-shader-1.dll`, whose HLSL frontend does not implement `Load4`, `Load`, or `InterlockedAdd` on `RWByteAddressBuffer`; the shaders fail with `E5005`, host ray tracing is turned off, and lighting is degraded.
+`larp.exe` compiles the five compute passes that set up host ray tracing through `d3dcompiler_47.dll`. Wine's builtin copy is backed by `libvkd3d-shader-1.dll`, whose HLSL frontend is reported to fail on two of them (`Load4` and `InterlockedAdd` on `RWByteAddressBuffer`, error `E5005`); if any pass fails, host ray tracing is turned off and lighting is degraded.
 
-Drop a native 64-bit Microsoft `d3dcompiler_47.dll` into `bin/` next to `larp.exe`, or let `./build.sh` fetch it automatically into `deps/`:
+Drop a native 64-bit Microsoft `d3dcompiler_47.dll` into `bin/` next to `larp.exe`, or have `build.sh` download it into `deps/`:
 
 ```bash
-# Automatic (default): extract the x64 DLL from Microsoft.Windows.SDK.CPP.
-./build.sh
+# Download: extract the x64 DLL from Microsoft.Windows.SDK.CPP (a 160 MB package, kept in cache/).
+D3DCOMPILER_ACCEPT_LICENSE=1 ./build.sh
 
-# Manual alternative from a mounted Windows install or the Windows SDK (not SysWOW64):
+# Or copy it from a mounted Windows install or the Windows SDK (not SysWOW64):
 cp "/mnt/windows/Program Files (x86)/Windows Kits/10/bin/<version>/x64/d3dcompiler_47.dll" bin/
 cp /mnt/windows/Windows/System32/D3DCompiler_47.dll bin/d3dcompiler_47.dll
 ```
 
-`build.sh --deploy /path/to/larp/bin` also copies the fetched DLL next to the deployed `larp.exe`. At launch, `launch-linux.sh` picks it up from `bin/`, from the directory containing `larp.exe`, the fetched `deps/` copy, or the path in `D3DCOMPILER_47=...`, and installs it into the prefix's `system32`. The existing `d3dcompiler_47=n,b` override then loads the native DLL ahead of Wine's builtin. If no native DLL is found, the launcher warns that host ray tracing will be disabled.
+The package is under the [Windows SDK licence](https://aka.ms/WinSDKLicenseURL), which `build.sh` does not accept for you: nothing is downloaded without `D3DCOMPILER_ACCEPT_LICENSE=1`. Read it first; its grant is worded for programs that run on a Microsoft operating system, so whether it covers use under Wine, or passing the DLL on with a deployed build, is for you to judge.
+
+`build.sh --deploy /path/to/larp/bin` also copies the DLL next to the deployed `larp.exe`. At launch, `launch-linux.sh` uses the path in `D3DCOMPILER_47=...` if set (and stops if that is not a 64-bit DLL), else the first 64-bit copy in `bin/`, the directory containing `larp.exe`, or `deps/`, and installs it into the prefix's `system32`, where the existing `d3dcompiler_47=n,b` override loads it ahead of Wine's builtin. What the prefix had before (a native copy of your own, or Wine's builtin) is set aside and comes back when the launcher no longer finds one to install. If the prefix ends up with only Wine's builtin, the launcher warns that host ray tracing may be disabled.
 
 ### AMD RADV `vkd3d-proton` Patches
 

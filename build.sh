@@ -22,9 +22,11 @@ Environment variables:
   DXC=/path/to/dxc                     Explicit DXC compiler path
   DXC_FETCH=0                          Disable automatic DXC download (default: 1)
   DXC_DIR=/path/to/dxc                 Directory for downloaded DXC (default: ./deps/dxc)
-  D3DCOMPILER_FETCH=0                  Disable automatic native d3dcompiler_47.dll fetch (default: 1)
+  D3DCOMPILER_ACCEPT_LICENSE=1         Accept the Windows SDK licence and download a native d3dcompiler_47.dll
+  D3DCOMPILER_FETCH=0                  Never download d3dcompiler_47.dll (default: 1)
   D3DCOMPILER_DIR=/path/to/dir         Directory for d3dcompiler_47.dll (default: ./deps)
-  D3DCOMPILER_VERSION=10.0.26100.7705  Microsoft.Windows.SDK.CPP NuGet version to extract
+  D3DCOMPILER_VERSION=10.0.26100.7705  Microsoft.Windows.SDK.CPP NuGet version to extract; a
+                                       different one needs its D3DCOMPILER_SHA256 too
   PROFILE=release|diag                 Build profile (default: release)
 EOF
 }
@@ -38,6 +40,8 @@ DXC_SHA256="${DXC_SHA256:-71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d
 DXC_URL="${DXC_URL:-https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/$DXC_ASSET}"
 D3DCOMPILER_VERSION="${D3DCOMPILER_VERSION:-10.0.26100.7705}"
 D3DCOMPILER_DIR="${D3DCOMPILER_DIR:-$HERE/deps}"
+D3DCOMPILER_SHA256="${D3DCOMPILER_SHA256:-ff455660bee071a744715a9665666fa29c07681579d3d815959a9eec5a556424}"
+D3DCOMPILER_URL="${D3DCOMPILER_URL:-https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/$D3DCOMPILER_VERSION/microsoft.windows.sdk.cpp.$D3DCOMPILER_VERSION.nupkg}"
 DEPLOY_DIR=""
 
 while [ $# -gt 0 ]; do
@@ -188,7 +192,7 @@ install_archive() {
   mv "$tmp" "$dir"
 }
 
-# Verify a file is a 64-bit Windows PE (COFF machine 0x8664)
+# Verify a file is a 64-bit Windows PE (PE signature, COFF machine 0x8664)
 is_pe64() {
   local f="$1" mz off machine
   [ -f "$f" ] || return 1
@@ -196,6 +200,7 @@ is_pe64() {
   [ "$mz" = "5a4d" ] || return 1
   off="$(od -An -tu4 -j60 -N4 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
   [[ "$off" =~ ^[0-9]+$ ]] || return 1
+  [ "$(od -An -tx1 -j"$off" -N4 -- "$f" 2>/dev/null | tr -d ' \n')" = "50450000" ] || return 1
   machine="$(od -An -tx2 -j$((off + 4)) -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
   [ "$machine" = "8664" ]
 }
@@ -300,65 +305,62 @@ fetch_dxc() {
   install_archive "$archive" "$DXC_SHA256" "$DXC_DIR" 0 bin/dxc lib/libdxcompiler.so
 }
 
-# Fetch the native Microsoft x64 d3dcompiler_47.dll used for larp.exe's host ray-tracing
-# shaders. Wine's builtin compiler cannot compile RWByteAddressBuffer Load4/Load/
-# InterlockedAdd, which turns host ray tracing off and degrades lighting at runtime.
-# The DLL is extracted from the official Microsoft.Windows.SDK.CPP NuGet package.
+# Finds the native Microsoft x64 d3dcompiler_47.dll that larp.exe compiles its host
+# ray-tracing shaders with under Wine, and leaves its path in D3DCOMPILER_DLL. A copy the
+# user put in $D3DCOMPILER_DIR or bin/ is used as it is. Otherwise, once the licence is
+# accepted, the DLL is taken from the official Microsoft.Windows.SDK.CPP NuGet package.
+D3DCOMPILER_DLL=""
 fetch_d3dcompiler() {
-  local dest="$D3DCOMPILER_DIR/d3dcompiler_47.dll" existing
-  for existing in "$dest" "$HERE/bin/d3dcompiler_47.dll"; do
-    if is_pe64 "$existing"; then
-      printf '%s\n' "$existing"
-      return 0
-    fi
-  done
-  if [ "${D3DCOMPILER_FETCH:-1}" = "0" ]; then
+  local dest="$D3DCOMPILER_DIR/d3dcompiler_47.dll"
+  local stamp="$dest$STAMP" ours=0 cand
+  [ -f "$stamp" ] && ours=1
+  # Ours and from the pinned package, or the user's own.
+  if is_pe64 "$dest" && { [ "$ours" = 0 ] || [ "$(cat "$stamp")" = "$D3DCOMPILER_SHA256" ]; }; then
+    D3DCOMPILER_DLL="$dest"
+    return 0
+  fi
+  cand="$HERE/bin/d3dcompiler_47.dll"
+  if is_pe64 "$cand"; then
+    D3DCOMPILER_DLL="$cand"
+    return 0
+  fi
+  # From here only a download helps; an older download of ours still serves without one.
+  if [ "$ours" = 1 ] && is_pe64 "$dest"; then
+    D3DCOMPILER_DLL="$dest"
+  fi
+  if [ "${D3DCOMPILER_FETCH:-1}" = "0" ] || [ "${D3DCOMPILER_ACCEPT_LICENSE:-}" != "1" ]; then
+    [ -n "$D3DCOMPILER_DLL" ]
+    return
+  fi
+  if [ -e "$dest" ] && [ "$ours" = 0 ]; then
+    echo "error: $dest exists and is not a 64-bit d3dcompiler_47.dll; remove it or set D3DCOMPILER_DIR" >&2
     return 1
   fi
 
-  local version="$D3DCOMPILER_VERSION"
-  local asset="microsoft.windows.sdk.cpp.$version.nupkg"
-  local sha="${D3DCOMPILER_SHA256:-ff455660bee071a744715a9665666fa29c07681579d3d815959a9eec5a556424}"
-  local url="${D3DCOMPILER_URL:-https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/$version/$asset}"
-  local archive="$HERE/cache/d3dcompiler/$asset"
-  local member="c/Redist/D3D/x64/d3dcompiler_47.dll"
-  local actual tmp
-
-  if [ ! -f "$archive" ] || [ "$(sha256_of "$archive" 2>/dev/null || true)" != "$sha" ]; then
-    echo "Downloading native d3dcompiler_47.dll (Microsoft.Windows.SDK.CPP $version)..." >&2
-    download "$url" "$archive" || {
-      echo "error: failed to download $url" >&2
-      return 1
-    }
-  fi
-  actual="$(sha256_of "$archive" 2>/dev/null || true)"
-  if [ "$actual" != "$sha" ]; then
-    rm -f "$archive"
-    echo "error: d3dcompiler NuGet archive checksum mismatch (expected $sha, got ${actual:-none})" >&2
-    return 1
-  fi
-
+  local archive="$HERE/cache/d3dcompiler/microsoft.windows.sdk.cpp.$D3DCOMPILER_VERSION.nupkg"
+  local member="c/Redist/D3D/x64/d3dcompiler_47.dll" tmp="$dest.partial.$$" ok=0
+  fetch_archive "$D3DCOMPILER_URL" "$archive" "$D3DCOMPILER_SHA256" || return 1
   mkdir -p "$D3DCOMPILER_DIR" || return 1
-  tmp="$D3DCOMPILER_DIR/.d3dcompiler_47.dll.partial.$$"
-  rm -f "$tmp"
+  CLEANUP+=("$tmp")
   if command -v unzip >/dev/null 2>&1; then
-    unzip -p "$archive" "$member" > "$tmp" 2>/dev/null || true
+    unzip -p "$archive" "$member" > "$tmp" 2>/dev/null && ok=1
   elif command -v bsdtar >/dev/null 2>&1; then
-    bsdtar -xOf "$archive" "$member" > "$tmp" 2>/dev/null || true
+    bsdtar -xOf "$archive" "$member" > "$tmp" 2>/dev/null && ok=1
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' \
-      "$archive" "$member" > "$tmp" 2>/dev/null || true
+      "$archive" "$member" > "$tmp" 2>/dev/null && ok=1
   else
     echo "error: unzip, bsdtar, or python3 is required to extract d3dcompiler_47.dll" >&2
     return 1
   fi
-  if [ ! -s "$tmp" ] || ! is_pe64 "$tmp"; then
-    rm -f "$tmp"
-    echo "error: $asset did not contain a 64-bit $member" >&2
+  if [ "$ok" != 1 ] || ! is_pe64 "$tmp"; then
+    echo "error: could not extract a 64-bit $member from $archive" >&2
     return 1
   fi
+  # The stamp goes first: a DLL without one would pass for the user's own.
+  printf '%s\n' "$D3DCOMPILER_SHA256" > "$stamp" || return 1
   mv -f "$tmp" "$dest" || return 1
-  printf '%s\n' "$dest"
+  D3DCOMPILER_DLL="$dest"
 }
 
 if [ -n "${MSVC_SDK:-}" ] && [ ! -d "$MSVC_SDK" ]; then
@@ -443,13 +445,13 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   fi
 fi
 
-D3DCOMPILER_DLL="$(fetch_d3dcompiler || true)"
+fetch_d3dcompiler || true
 if [ -n "$D3DCOMPILER_DLL" ]; then
   echo "Using native d3dcompiler_47: $D3DCOMPILER_DLL" >&2
-elif [ "${D3DCOMPILER_FETCH:-1}" = "0" ]; then
-  echo "warning: D3DCOMPILER_FETCH=0 and no native d3dcompiler_47.dll was found; host ray tracing will be disabled at runtime" >&2
+elif [ "${D3DCOMPILER_FETCH:-1}" != "0" ] && [ "${D3DCOMPILER_ACCEPT_LICENSE:-}" = "1" ]; then
+  echo "warning: could not fetch a native d3dcompiler_47.dll (see README-LINUX.md)" >&2
 else
-  echo "warning: could not fetch a native d3dcompiler_47.dll; host ray tracing will be disabled at runtime (put it in deps/ or bin/, or set D3DCOMPILER_47=/path/to/d3dcompiler_47.dll at launch)" >&2
+  echo "note: no native d3dcompiler_47.dll in deps/ or bin/ to deploy. Wine needs one for host ray tracing; see README-LINUX.md (D3DCOMPILER_ACCEPT_LICENSE=1 downloads it)" >&2
 fi
 
 unset RUSTFLAGS
