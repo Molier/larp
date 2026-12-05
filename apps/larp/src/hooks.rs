@@ -1811,15 +1811,6 @@ fn retail_resolution_settings(settings: usize) {
         )
     };
 
-    // SAFETY: these are fields in the same settings block. The legacy UI
-    // dimensions are held at the authored 4K size for every output below 4K.
-    unsafe {
-        let block = settings as *mut u8;
-        block.add(0x638).write(u8::from((width, height) != (3840, 2160)));
-        block.add(0x63C).cast::<u32>().write_unaligned(3840);
-        block.add(0x640).cast::<u32>().write_unaligned(2160);
-    }
-
     let (series_s, series_x) = if (width, height) == (3840, 2160) {
         // Restore each branch's own retail immediate when returning to 4K.
         (0x0520_0000, 0x0400_0000)
@@ -1839,6 +1830,15 @@ fn retail_resolution_settings(settings: usize) {
             return;
         }
     }
+    // SAFETY: these are fields in the same settings block. The legacy UI
+    // dimensions are held at the authored 4K size for every output below 4K.
+    unsafe {
+        let block = settings as *mut u8;
+        block.add(0x638).write(u8::from((width, height) != (3840, 2160)));
+        block.add(0x63C).cast::<u32>().write_unaligned(3840);
+        block.add(0x640).cast::<u32>().write_unaligned(2160);
+    }
+
     tracing::debug!("resolution workaround: UI layout 3840x2160, pool sizes {series_s:#x}/{series_x:#x} for {width}x{height}");
 }
 
