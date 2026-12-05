@@ -66,8 +66,9 @@
 //! reads, which names it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -104,13 +105,107 @@ pub enum Case {
     Item = 3,
     /// A texture the title Maps with a read lock (`super::mapped`).
     ReadMap = 4,
+    /// Phone-camera capture target (960x536 linear RGBA8): copied back and
+    /// landed into title memory so the title's CPU JPEG encoder sees it.
+    PhonePhoto = 5,
 }
 
-const CASES: usize = 5;
+const CASES: usize = 6;
+
+const PHONE_PHOTO_WIDTH: u64 = 960;
+const PHONE_PHOTO_HEIGHT: u32 = 536;
+const PHONE_PHOTO_FORMAT: u32 = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+
+fn phone_photo_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PHONE_PHOTO_BACK")
+            .ok()
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Whether a live title `Resource` is the phone-camera photo render target:
+/// 960x536, 1 mip, 1 slice, single-sample, ALLOW_RENDER_TARGET, linear RGBA8
+/// texture backed by title memory that the CPU reads to encode gallery JPEGs.
+fn phone_photo_desc(this: crate::object::This) -> Option<(*const u8, crate::resource::ResourceDesc)> {
+    const TEXTURE_2D: u32 = 3;
+    const RENDER_TARGET: u32 = 0x1;
+    const DEPTH: u32 = 0x2;
+    if !phone_photo_enabled() || !crate::resource::is_resource(this) {
+        return None;
+    }
+    let (ptr, desc) = crate::resource::texture_memory(this)?;
+    if ptr.is_null()
+        || desc.dimension() != TEXTURE_2D
+        || desc.width() != PHONE_PHOTO_WIDTH
+        || desc.height() != PHONE_PHOTO_HEIGHT
+        || desc.format() != PHONE_PHOTO_FORMAT
+        || desc.mip_levels() != 1
+        || desc.depth_or_array() != 1
+        || desc.samples() > 1
+        || desc.flags() & RENDER_TARGET == 0
+        || desc.flags() & DEPTH != 0
+    {
+        return None;
+    }
+    let linear = crate::resource::texture_layout(&desc)
+        .and_then(|t| t.planes.first().map(|p| p.layout.desc.swizzle.0 == 0))
+        .unwrap_or(false);
+    linear.then_some((ptr, desc))
+}
+
+const MAX_PHOTO_POOL: usize = 4;
+
+/// Title-memory landing descriptor for textures whose CPU readers read
+/// title memory directly (phone-camera photo target). Each in-flight copy
+/// takes its own readback [`Block`] from `pool` so overlapping submissions
+/// never overwrite an in-flight CPU landing.
+struct TitleLand {
+    memory: usize,
+    len: usize,
+    row_bytes: usize,
+    rows: usize,
+    host_pitch: usize,
+    console_pitch: usize,
+    alive: AtomicBool,
+    writing: Mutex<()>,
+    pool: Mutex<Vec<Block>>,
+}
+
+impl TitleLand {
+    fn take_slot(&self, size: u64) -> Option<Block> {
+        if !self.alive.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(block) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(block);
+        }
+        Block::make(size)
+    }
+
+    fn return_slot(&self, block: Block) {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if self.alive.load(Ordering::Acquire) && pool.len() < MAX_PHOTO_POOL {
+            pool.push(block);
+        } else {
+            drop(pool);
+            release(block);
+        }
+    }
+
+    fn drain_pool(&self) {
+        let drained = std::mem::take(&mut *self.pool.lock().unwrap_or_else(|e| e.into_inner()));
+        for block in drained {
+            release(block);
+        }
+    }
+}
 
 /// A readback buffer of the layer's, mapped from its making to its
 /// release.
-struct Block {
+pub(super) struct Block {
     buffer: ID3D12Resource,
     /// Where it is mapped.
     data: usize,
@@ -182,7 +277,11 @@ fn release(block: Block) {
 /// A texture's buffer.
 pub(crate) struct Kept {
     case: Case,
-    buffer: ID3D12Resource,
+    /// Permanent readback buffer for cases whose title CPU reads it directly
+    /// (`RegionMap`, `QueryTarget`, `WaterTarget`, `ReadMap`). `None` for
+    /// `PhonePhoto`, which checks out a dedicated [`Block`] per submission
+    /// from `land.pool`.
+    buffer: Option<ID3D12Resource>,
     data: usize,
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
@@ -192,9 +291,19 @@ pub(crate) struct Kept {
     /// The frame the last copy that has run was sent in, plus one (0:
     /// none has run).
     ran_sent: AtomicU64,
+    /// Optional title-memory landing for textures read directly by address
+    /// without a Map or title hook (phone-camera 960x536 linear RGBA8).
+    land: Option<TitleLand>,
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
+}
+
+/// One copy scheduled behind a submission.
+pub(super) struct CopyItem {
+    pub(super) kept: Arc<Kept>,
+    pub(super) copy: Arc<HostTexture>,
+    pub(super) slot: Option<Block>,
 }
 
 /// An item's block.
@@ -294,6 +403,9 @@ fn add(i: usize, n: u64) {
 pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
     add(ASKED + case as usize, 1);
     if let Some(k) = kept().by_resource.get(&resource) {
+        if k.data == 0 {
+            return Err("texture lands directly into title memory");
+        }
         add(AGAIN, 1);
         return Ok(k.data);
     }
@@ -302,6 +414,117 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
         add(REFUSED, 1);
     }
     made
+}
+
+/// Called from `HostList::uses()` while `this` is live: if `this` is the
+/// phone-camera 960x536 linear RGBA8 render target, registers a `PhonePhoto`
+/// copy-back entry before the submission runs.
+pub(crate) fn note_phone_photo(this: crate::object::This, copy: &Arc<HostTexture>) {
+    let Some((title_ptr, desc)) = phone_photo_desc(this) else {
+        return;
+    };
+    let resource = this as usize;
+    if kept().by_resource.contains_key(&resource) {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    // SAFETY: a live host texture.
+    let d = unsafe { copy.texture.GetDesc() };
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut rows = 0u32;
+    let mut total = 0u64;
+    // SAFETY: outputs for subresource 0.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            &d,
+            0,
+            1,
+            0,
+            Some(&raw mut footprint),
+            Some(&raw mut rows),
+            None,
+            Some(&raw mut total),
+        )
+    };
+    if total == 0 || total == u64::MAX {
+        return;
+    }
+    let total = total.max(
+        u64::from(footprint.Footprint.RowPitch)
+            * u64::from(rows)
+            * u64::from(footprint.Footprint.Depth.max(1)),
+    );
+    let Some(land) = build_title_land(title_ptr, &desc, &footprint, total) else {
+        return;
+    };
+    let k = Arc::new(Kept {
+        case: Case::PhonePhoto,
+        buffer: None,
+        data: 0,
+        size: total,
+        footprint,
+        in_air: Mutex::default(),
+        ran_sent: AtomicU64::new(0),
+        land: Some(land),
+        #[cfg(feature = "diagnostics")]
+        checked: AtomicU64::new(0),
+    });
+    let mut kepts = kept_mut();
+    if kepts.by_resource.contains_key(&resource) {
+        return;
+    }
+    kepts.by_resource.insert(resource, k);
+    drop(kepts);
+    add(ASKED + Case::PhonePhoto as usize, 1);
+    add(MADE_BY + Case::PhonePhoto as usize, 1);
+    add(MADE_BYTES_BY + Case::PhonePhoto as usize, total);
+    tracing::debug!(
+        resource,
+        ?desc,
+        bytes = total,
+        row_pitch = footprint.Footprint.RowPitch,
+        "readback buffers: registered phone-camera photo target for title-memory copy-back"
+    );
+}
+
+fn build_title_land(
+    title_ptr: *const u8,
+    desc: &crate::resource::ResourceDesc,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    total: u64,
+) -> Option<TitleLand> {
+    if title_ptr.is_null() {
+        return None;
+    }
+    let texture = crate::resource::texture_layout(desc)?;
+    let plane = texture.planes.first()?;
+    let mip = plane.layout.mips.first()?;
+    if plane.layout.desc.swizzle.0 != 0 {
+        return None;
+    }
+    let elem = usize::try_from(plane.layout.desc.element_bytes).ok()?;
+    let console_pitch = usize::try_from(mip.pitch).ok()?.checked_mul(elem)?;
+    let row_bytes = usize::try_from(desc.width()).ok()?.checked_mul(elem)?;
+    let land_rows = usize::try_from(desc.height()).ok()?;
+    let host_pitch = usize::try_from(footprint.Footprint.RowPitch).ok()?;
+    let len = console_pitch.checked_mul(land_rows)?;
+    let host_needed = host_pitch.checked_mul(land_rows)?;
+    if row_bytes == 0 || row_bytes > console_pitch || row_bytes > host_pitch || host_needed as u64 > total {
+        return None;
+    }
+    Some(TitleLand {
+        memory: title_ptr as usize,
+        len,
+        row_bytes,
+        rows: land_rows,
+        host_pitch,
+        console_pitch,
+        alive: AtomicBool::new(true),
+        writing: Mutex::new(()),
+        pool: Mutex::new(Vec::new()),
+    })
 }
 
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
@@ -382,12 +605,13 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let block = Block::make(total).ok_or("no read-back buffer")?;
     let k = Arc::new(Kept {
         case,
-        buffer: block.buffer,
+        buffer: Some(block.buffer),
         data: block.data,
         size: block.size,
         footprint,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
+        land: None,
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
     });
@@ -396,10 +620,15 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         let mut kepts = kept_mut();
         if let Some(other) = kepts.by_resource.get(&resource) {
             // Asked for on two threads at once: the first made stands.
-            let data = other.data;
+            let other_data = other.data;
             drop(kepts);
-            release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
-            return Ok(data);
+            if let Some(buf) = k.buffer.clone() {
+                release(Block { buffer: buf, data: k.data, size: k.size });
+            }
+            if other_data == 0 {
+                return Err("texture lands directly into title memory");
+            }
+            return Ok(other_data);
         }
         kepts.by_resource.insert(resource, k.clone());
         #[cfg(feature = "diagnostics")]
@@ -432,29 +661,38 @@ pub(crate) fn forget(resource: usize) {
             return;
         };
         #[cfg(feature = "diagnostics")]
-        kepts.by_data.remove(&k.data);
+        if k.data != 0 {
+            kepts.by_data.remove(&k.data);
+        }
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
-    release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+    if let Some(land) = &k.land {
+        land.alive.store(false, Ordering::Release);
+        drop(land.writing.lock().unwrap_or_else(|e| e.into_inner()));
+        land.drain_pool();
+    }
+    if let Some(buf) = k.buffer.clone() {
+        release(Block { buffer: buf, data: k.data, size: k.size });
+    }
 }
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
-    let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
+pub(super) fn written(runs: &[&HostList]) -> Vec<CopyItem> {
+    let mut raw: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
     let any_first = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
-            return work;
+            return Vec::new();
         }
         for run in runs {
             for (resource, copy) in run.wrote() {
                 if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                    && !raw.iter().any(|(w, _)| Arc::ptr_eq(w, k))
                 {
-                    work.push((k.clone(), copy));
+                    raw.push((k.clone(), copy));
                 }
             }
         }
@@ -462,9 +700,21 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     };
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
+        first.retain(|(f, _)| !raw.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
         add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
+        raw.extend(first);
+    }
+    let mut work = Vec::with_capacity(raw.len());
+    for (kept, copy) in raw {
+        let slot = if let Some(land) = &kept.land {
+            let Some(block) = land.take_slot(kept.size) else {
+                continue;
+            };
+            Some(block)
+        } else {
+            None
+        };
+        work.push(CopyItem { kept, copy, slot });
     }
     work
 }
@@ -472,19 +722,27 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
-    for (k, copy) in work {
+pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[CopyItem]) {
+    for item in work {
+        let Some(dst_buf) = item
+            .slot
+            .as_ref()
+            .map(|b| &b.buffer)
+            .or(item.kept.buffer.as_ref())
+        else {
+            continue;
+        };
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
+                pResource: std::mem::transmute_copy(dst_buf),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: item.kept.footprint },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&copy.texture),
+                pResource: std::mem::transmute_copy(&item.copy.texture),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
@@ -494,30 +752,63 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
-    for (k, _) in work {
-        add(COPIES_BY + k.case as usize, 1);
-        add(COPY_BYTES_BY + k.case as usize, k.size);
-        k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+pub(super) fn sent(work: &[CopyItem], frame: u64) {
+    for item in work {
+        add(COPIES_BY + item.kept.case as usize, 1);
+        add(COPY_BYTES_BY + item.kept.case as usize, item.kept.size);
+        item.kept.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
     }
 }
 
 /// The copies of `work` were not recorded (no list behind): each is owed
 /// behind the next submission, while its texture lives.
-pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+pub(super) fn not_recorded(work: Vec<CopyItem>) {
     add(NOT_RECORDED, work.len() as u64);
+    let mut to_requeue = Vec::new();
+    for item in work {
+        if let (Some(land), Some(slot)) = (&item.kept.land, item.slot) {
+            land.return_slot(slot);
+        }
+        to_requeue.push((item.kept, item.copy));
+    }
     let mut kepts = kept_mut();
-    for (k, copy) in work {
-        if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
-            kepts.first.push((k.clone(), copy.clone()));
+    for (k, copy) in to_requeue {
+        if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, &k))
+            && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, &k))
+        {
+            kepts.first.push((k, copy));
         }
     }
 }
 
 /// A copy sent in `frame` has run (its submission's lists have): counted,
-/// nothing else to do.
-pub(super) fn ran(k: &Kept, frame: u64) {
+/// and for phone-camera photo targets landed into title memory so the
+/// title's CPU JPEG encoder sees the drawn image.
+pub(super) fn ran(k: &Kept, frame: u64, slot: Option<Block>) {
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+    if let Some(land) = &k.land {
+        if let Some(src_data) = slot.as_ref().map(|b| b.data).or((k.data != 0).then_some(k.data)) {
+            let _guard = land.writing.lock().unwrap_or_else(|e| e.into_inner());
+            if land.alive.load(Ordering::Acquire) {
+                crate::watch::our_write(land.memory, land.len, || {
+                    if land.host_pitch == land.console_pitch {
+                        crate::host::write_mapped(land.memory as *mut u8, src_data as *const u8, land.len);
+                    } else {
+                        for row in 0..land.rows {
+                            let src = (src_data + row * land.host_pitch) as *const u8;
+                            let dst = (land.memory + row * land.console_pitch) as *mut u8;
+                            crate::host::write_mapped(dst, src, land.row_bytes);
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(block) = slot {
+            land.return_slot(block);
+        }
+    } else if let Some(block) = slot {
+        release(block);
+    }
     k.ran_sent.store(frame + 1, Relaxed);
     let waited = crate::frame::current().saturating_sub(frame);
     add(RAN, 1);

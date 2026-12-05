@@ -120,6 +120,30 @@ impl ResourceDesc {
     pub(crate) fn samples(&self) -> u32 {
         self.sample_count
     }
+
+    pub(crate) fn dimension(&self) -> u32 {
+        self.dimension
+    }
+
+    pub(crate) fn width(&self) -> u64 {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub(crate) fn depth_or_array(&self) -> u16 {
+        self.depth_or_array_size
+    }
+
+    pub(crate) fn mip_levels(&self) -> u16 {
+        self.mip_levels
+    }
+
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
 }
 
 #[repr(C)]

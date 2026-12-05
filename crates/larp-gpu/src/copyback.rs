@@ -70,7 +70,9 @@ pub(crate) fn writes(state: u32) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// Phone-photo copies carry their own dedicated readback block so overlapping
+/// submissions never clobber an in-flight CPU landing.
+pub(crate) struct Back(Arc<buffers::Kept>, u64, Option<buffers::Block>);
 
 // ----- Counts -----
 
@@ -236,9 +238,9 @@ pub(crate) fn behind(
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
-        if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
-            sources.push(copy);
+    for item in &kept {
+        if !sources.iter().any(|s| Arc::ptr_eq(s, &item.copy)) {
+            sources.push(&item.copy);
         }
     }
     // Behind the runs' lists each is in the layouts they leave it in
@@ -262,23 +264,28 @@ pub(crate) fn behind(
         readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {
-        buffers::not_recorded(&kept);
+        buffers::not_recorded(kept);
         readbacks::not_recorded(&buffer_copies);
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(
+            kept.into_iter()
+                .map(|item| Back(item.kept, frame, item.slot))
+                .collect(),
+        );
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`), and for phone-camera photo targets landed
+/// into title memory.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+    for Back(k, sent, slot) in backs {
+        buffers::ran(&k, sent, slot);
     }
 }
 
