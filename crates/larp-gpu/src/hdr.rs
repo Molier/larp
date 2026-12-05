@@ -12,8 +12,9 @@
 //! plane decoded by its colour space, the picture scaled to paper white (and,
 //! with PsychoV, tonemapped to the peak), the planes over it blended in SDR
 //! gamma relative to the interface's white, and the result written as PQ.
-//! The same pass writes SDR where the swap chain refuses HDR10, so a title
-//! told HDR is never shown with the wrong encoding.
+//! The same pass writes SDR where the swap chain refuses HDR10, the
+//! picture's highlights rolled off into SDR's range, so a title told HDR is
+//! never shown with the wrong encoding.
 //!
 //! Settings (the layer's settings file and menu, `larp-hle` `settings`;
 //! the `LARP_*` variable of each wins over both):
@@ -364,37 +365,73 @@ pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
     true
 }
 
-/// The colour spaces of the planes of the last present, in the order the
-/// pass lays them (`crate::queue`): what the frames generated after it are
-/// shown with too.
-static SPACES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// A plane the pass draws: a texture readable by pixel shaders, the format
+/// it is viewed in, and the colour space (`DXGI_COLOR_SPACE_TYPE`) the title
+/// presents it in.
+pub(crate) type Plane<'a> = (&'a ID3D12Resource, DXGI_FORMAT, u32);
 
-/// Notes the colour spaces of a present's planes, the picture's first.
-pub(crate) fn presented(spaces: &[u32]) {
-    for (i, at) in SPACES.iter().enumerate() {
-        at.store(spaces.get(i).copied().unwrap_or(0), Ordering::Relaxed);
-    }
-    static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != spaces {
-        tracing::info!(?spaces, "HDR: the planes' colour spaces (DXGI_COLOR_SPACE_TYPE), the picture's first");
-        *last = spaces.to_vec();
+/// `DXGI_COLOR_SPACE_TYPE`'s RGB values, as the title gives them.
+const SPACE_G22_P709: u32 = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709.0 as u32;
+const SPACE_G10_P709: u32 = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709.0 as u32;
+const SPACE_STUDIO_G22_P709: u32 = DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709.0 as u32;
+const SPACE_STUDIO_G22_P2020: u32 = DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P2020.0 as u32;
+const SPACE_G2084_P2020: u32 = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0 as u32;
+const SPACE_STUDIO_G2084_P2020: u32 = DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020.0 as u32;
+const SPACE_G22_P2020: u32 = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020.0 as u32;
+
+/// The shader's `DECODE_*`.
+const DECODE_G22_P709: u32 = 0;
+const DECODE_G10_P709: u32 = 1;
+const DECODE_G2084_P2020: u32 = 2;
+const DECODE_G22_P2020: u32 = 3;
+/// Studio range, of 10-bit codes (64 to 940) and of 8-bit ones (16 to 235).
+const DECODE_STUDIO: u32 = 0x100;
+const DECODE_STUDIO8: u32 = 0x200;
+
+/// Whether a plane presented in `space` holds an HDR picture (ST 2084 or
+/// linear): the one the pass lays first (`crate::queue`).
+pub(crate) fn space_is_hdr(space: u32) -> bool {
+    matches!(space, SPACE_G10_P709 | SPACE_G2084_P2020 | SPACE_STUDIO_G2084_P2020)
+}
+
+/// How the pass decodes a plane (`DECODE_*` in the shader). A colour space
+/// that is not one of the RGB ones here (the YCbCr ones, HLG) is decoded by
+/// the plane's format, and said once.
+fn decode(space: u32, format: DXGI_FORMAT) -> u32 {
+    let studio = if format == DXGI_FORMAT_R10G10B10A2_UNORM { DECODE_STUDIO } else { DECODE_STUDIO8 };
+    match space {
+        SPACE_G2084_P2020 => DECODE_G2084_P2020,
+        SPACE_STUDIO_G2084_P2020 => DECODE_G2084_P2020 | studio,
+        SPACE_G10_P709 => DECODE_G10_P709,
+        SPACE_G22_P2020 => DECODE_G22_P2020,
+        SPACE_STUDIO_G22_P2020 => DECODE_G22_P2020 | studio,
+        SPACE_STUDIO_G22_P709 if format != DXGI_FORMAT_R16G16B16A16_FLOAT => DECODE_G22_P709 | studio,
+        other => {
+            if other != SPACE_G22_P709 && other != SPACE_STUDIO_G22_P709 {
+                static ONCE: AtomicBool = AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        colour_space = other,
+                        format = format.0,
+                        "HDR: a plane in a colour space the pass does not decode; it is decoded by its format (said once)"
+                    );
+                }
+            }
+            // A half-float plane said to be in gamma: taken as linear, as
+            // half floats are on PC.
+            if format == DXGI_FORMAT_R16G16B16A16_FLOAT { DECODE_G10_P709 } else { DECODE_G22_P709 }
+        }
     }
 }
 
-/// How the pass decodes a plane (`DECODE_*` in the shader).
-fn decode(space: u32, format: DXGI_FORMAT) -> u32 {
-    match space {
-        // RGB_FULL_G2084_NONE_P2020, RGB_STUDIO_G2084_NONE_P2020.
-        12 | 13 => 2,
-        // RGB_FULL_G10_NONE_P709 (scRGB).
-        1 => 1,
-        // RGB_FULL_G22_NONE_P2020, RGB_STUDIO_G22_NONE_P2020.
-        17 | 14 => 3,
-        // A half-float plane said to be in gamma: taken as linear, as half
-        // floats are on PC.
-        _ if format == DXGI_FORMAT_R16G16B16A16_FLOAT => 1,
-        _ => 0,
+/// Logs the colour spaces of a present's planes where they are not the
+/// last ones logged.
+fn spaces_said(planes: &[Plane]) {
+    static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if !last.iter().copied().eq(planes.iter().map(|p| p.2)) {
+        *last = planes.iter().map(|p| p.2).collect();
+        tracing::info!(spaces = ?*last, "HDR: the planes' colour spaces (DXGI_COLOR_SPACE_TYPE), the picture's first");
     }
 }
 
@@ -571,9 +608,8 @@ impl Pass {
 }
 
 /// Records into `list`, a list of the layer's own, the draw of `planes`
-/// (each a texture readable by pixel shaders and the format it is viewed
-/// in; the picture first, the others over it in order, two at most) over
-/// all of `back`, a render target of `size` and `format`. Sets the list's
+/// (the picture first, the others over it in order, two at most) over all
+/// of `back`, a render target of `size` and `format`. Sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor and
 /// topology and puts none of them back. False if nothing was drawn.
 pub(crate) fn record(
@@ -582,7 +618,7 @@ pub(crate) fn record(
     back: &ID3D12Resource,
     size: [u32; 2],
     format: DXGI_FORMAT,
-    planes: &[(&ID3D12Resource, DXGI_FORMAT)],
+    planes: &[Plane],
 ) -> bool {
     let Some((base, overs)) = planes.split_first() else { return false };
     let Some(pass) = pass(&host.device) else { return false };
@@ -593,20 +629,30 @@ pub(crate) fn record(
             tracing::warn!(planes = planes.len(), "HDR: more than three planes; the later ones are not shown (said once)");
         }
     }
+    spaces_said(planes);
     let c = look();
-    let space = |i: usize| SPACES[i].load(Ordering::Relaxed);
+    let hdr10 = HDR10.load(Ordering::Relaxed);
+    if overs.iter().take(2).any(|o| decode(o.2, o.1) & (DECODE_STUDIO | DECODE_STUDIO8) != 0) {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "HDR: a plane over the picture is in a studio range colour space; it is taken as full range, its colours being weighted by its alpha (said once)"
+            );
+        }
+    }
     let constants = Constants {
-        base_decode: decode(space(0), base.1),
+        base_decode: decode(base.2, base.1),
         over_count: overs.len().min(2) as u32,
         over_decode: [
-            overs.first().map_or(0, |o| decode(space(1), o.1)),
-            overs.get(1).map_or(0, |o| decode(space(2), o.1)),
+            overs.first().map_or(0, |o| decode(o.2, o.1)),
+            overs.get(1).map_or(0, |o| decode(o.2, o.1)),
         ],
         paper_white: c.paper_white,
-        ui_white: c.ui_white,
+        // In SDR the interface's white is the picture's: SDR has one white.
+        ui_white: if hdr10 { c.ui_white } else { c.paper_white },
         peak: c.peak,
         tonemap: u32::from(c.tonemapper == Tonemapper::PsychoV),
-        output: u32::from(!HDR10.load(Ordering::Relaxed)),
+        output: u32::from(!hdr10),
         reference: REFERENCE,
         sdr_gamma: SDR_GAMMA,
         pad: 0,
@@ -693,7 +739,7 @@ fn pq(nits: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::pq;
+    use super::*;
 
     #[test]
     fn pq_reference_points() {
@@ -702,5 +748,23 @@ mod tests {
         assert!((pq(100.0) - 0.508).abs() < 0.001);
         assert!((pq(203.0) - 0.58).abs() < 0.001);
         assert!((pq(10000.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn colour_spaces_by_their_dxgi_numbers() {
+        let ten = DXGI_FORMAT_R10G10B10A2_UNORM;
+        assert_eq!(decode(12, ten), DECODE_G2084_P2020);
+        assert_eq!(decode(14, ten), DECODE_G2084_P2020 | DECODE_STUDIO);
+        assert_eq!(decode(17, ten), DECODE_G22_P2020);
+        assert_eq!(decode(3, ten), DECODE_G22_P2020 | DECODE_STUDIO);
+        assert_eq!(decode(2, ten), DECODE_G22_P709 | DECODE_STUDIO);
+        assert_eq!(decode(2, DXGI_FORMAT_R8G8B8A8_UNORM), DECODE_G22_P709 | DECODE_STUDIO8);
+        assert_eq!(decode(1, DXGI_FORMAT_R16G16B16A16_FLOAT), DECODE_G10_P709);
+        assert_eq!(decode(0, ten), DECODE_G22_P709);
+        assert_eq!(decode(0, DXGI_FORMAT_R16G16B16A16_FLOAT), DECODE_G10_P709);
+        // 13 is a YCbCr space: not RGB PQ.
+        assert_eq!(decode(13, ten), DECODE_G22_P709);
+        assert!(space_is_hdr(12) && space_is_hdr(14) && space_is_hdr(1));
+        assert!(!space_is_hdr(13) && !space_is_hdr(17) && !space_is_hdr(0));
     }
 }

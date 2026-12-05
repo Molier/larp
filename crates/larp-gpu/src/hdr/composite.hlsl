@@ -8,6 +8,10 @@
 //
 // Units: linear light in nits, BT.709 primaries, until the output's encoding.
 //
+// Where the swap chain cannot present HDR the picture's highlights are rolled
+// off into SDR's range (`RollOff`) before the interface is laid over it, so
+// the interface keeps its own white.
+//
 // The optional tonemapper is RenoDX's PsychoV (test 17), vendored unchanged
 // under `renodx/` (MIT, `renodx/LICENSE`). Experimental: it runs over the
 // picture the title already tonemapped, not before the title's tonemapper as
@@ -43,10 +47,16 @@ cbuffer Constants : register(b0) {
   uint pad0;
 };
 
+// A plane's decoding: its kind in the low byte, and where its code values
+// are studio (limited) range DECODE_STUDIO (of 10-bit codes) or
+// DECODE_STUDIO8 (of 8-bit ones).
 static const uint DECODE_G22_P709 = 0;
 static const uint DECODE_G10_P709 = 1;
 static const uint DECODE_G2084_P2020 = 2;
 static const uint DECODE_G22_P2020 = 3;
+static const uint DECODE_KIND = 0xFF;
+static const uint DECODE_STUDIO = 0x100;
+static const uint DECODE_STUDIO8 = 0x200;
 
 static const uint TONEMAP_NONE = 0;
 static const uint TONEMAP_PSYCHOV = 1;
@@ -87,51 +97,101 @@ float3 NitsToPq(float3 nits) {
 // A plane's colour as linear BT.709 relative to its SDR white (1.0), for
 // the SDR encodings, or as nits, for the HDR ones (`IsHdr`).
 bool IsHdr(uint decode) {
-  return decode == DECODE_G10_P709 || decode == DECODE_G2084_P2020;
+  uint kind = decode & DECODE_KIND;
+  return kind == DECODE_G10_P709 || kind == DECODE_G2084_P2020;
+}
+
+// Studio range (10-bit codes 64 to 940, 8-bit ones 16 to 235) to full range.
+float3 FullRange(float3 c, uint decode) {
+  if ((decode & DECODE_STUDIO) != 0) return saturate((c - 64.f / 1023.f) * (1023.f / 876.f));
+  if ((decode & DECODE_STUDIO8) != 0) return saturate((c - 16.f / 255.f) * (255.f / 219.f));
+  return c;
 }
 
 float3 DecodeLinear(float3 c, uint decode) {
-  if (decode == DECODE_G10_P709) return c * 80.f;
-  if (decode == DECODE_G2084_P2020) return mul(BT2020_TO_BT709, PqToNits(c));
-  if (decode == DECODE_G22_P2020) return mul(BT2020_TO_BT709, SignPow(c, sdr_gamma));
+  uint kind = decode & DECODE_KIND;
+  if (kind == DECODE_G10_P709) return c * 80.f;
+  if (kind == DECODE_G2084_P2020) return mul(BT2020_TO_BT709, PqToNits(c));
+  if (kind == DECODE_G22_P2020) return mul(BT2020_TO_BT709, SignPow(c, sdr_gamma));
   return SignPow(c, sdr_gamma);
+}
+
+// An HDR picture relative to its SDR white, which the title tonemapped to at
+// most `top`, brought into SDR's range: as it is up to the knee, its
+// luminance above that rolled off so that `top` lands on white, and a colour
+// still outside [0, 1] drawn toward its own grey (its hue kept).
+static const float SDR_KNEE = 0.5f;
+
+float3 RollOff(float3 c, float top) {
+  float y = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+  if (!(y > 0.f)) return 0.f;
+  float mapped = y;
+  if (y > SDR_KNEE && top > 1.f) {
+    float span = 1.f - SDR_KNEE;
+    float x = (y - SDR_KNEE) / span;
+    float w = (top - SDR_KNEE) / span;
+    mapped = SDR_KNEE + span * x * (1.f + x / (w * w)) / (1.f + x);
+  }
+  mapped = min(mapped, 1.f);
+  float3 scaled = c * (mapped / y);
+  float hi = max(scaled.r, max(scaled.g, scaled.b));
+  float lo = min(scaled.r, min(scaled.g, scaled.b));
+  float keep = 1.f;
+  if (hi > 1.f) keep = min(keep, (1.f - mapped) / (hi - mapped));
+  if (lo < 0.f) keep = min(keep, mapped / (mapped - lo));
+  return mapped + (scaled - mapped) * keep;
 }
 
 // The picture, in nits (BT.709).
 float3 Picture(float3 c) {
-  float3 linear_c = DecodeLinear(c, base_decode);
+  float3 linear_c = DecodeLinear(FullRange(c, base_decode), base_decode);
   if (!IsHdr(base_decode)) {
-    // An SDR picture: its white at paper white. PsychoV only compresses
-    // what lies above white, which an SDR picture does not have.
+    // An SDR picture: its white at paper white, and no tonemapper (it has
+    // nothing above white to map).
     return linear_c * paper_white;
   }
   // An HDR picture: the title tonemapped it for a peak of
-  // peak * reference / paper_white (`crate::hdr::title_peak`), scaled here
-  // to paper white.
-  if (tonemap == TONEMAP_PSYCHOV) {
-    float3 relative = linear_c / reference;
-    float3 mapped = renodx::tonemap::psychov::psychotm_test17(relative, peak / paper_white);
-    return mapped * paper_white;
+  // peak * reference / paper_white (`crate::hdr::title_peak`), so relative
+  // to its white it reaches peak / paper_white.
+  float3 relative = linear_c / reference;
+  float top = peak / paper_white;
+  if (output == OUTPUT_SDR) {
+    // No HDR to present it in: into SDR's range, once, before the planes
+    // over it are laid. PsychoV maps to white itself; its result is only
+    // held inside the range.
+    if (tonemap == TONEMAP_PSYCHOV) {
+      relative = RollOff(renodx::tonemap::psychov::psychotm_test17(relative, 1.f), 1.f);
+    } else {
+      relative = RollOff(relative, top);
+    }
+  } else if (tonemap == TONEMAP_PSYCHOV) {
+    relative = renodx::tonemap::psychov::psychotm_test17(relative, top);
   }
-  return linear_c * (paper_white / reference);
+  return relative * paper_white;
 }
 
 // Lays a plane over the picture (`nits`, BT.709): its colours weighted by
 // its alpha, as the console's display blends planes. An SDR plane blends in
 // its own gamma relative to its white (ui_white), so that its edges and
 // shadows look as they do over an SDR picture; an HDR plane in its encoding.
+// A plane's colours are weighted by its alpha, so a studio range plane is
+// taken as full range (`crate::hdr` says so once): how its range's offset
+// goes with its alpha is not known.
 float3 Over(float3 nits, float4 plane, uint decode) {
-  if (decode == DECODE_G2084_P2020) {
-    float3 under = NitsToPq(mul(BT709_TO_BT2020, max(nits, 0.f)));
+  uint kind = decode & DECODE_KIND;
+  if (kind == DECODE_G2084_P2020) {
+    // Held to what PQ can say in BT.2020, not in BT.709: the picture's
+    // colours outside BT.709 stay under a clear plane.
+    float3 under = NitsToPq(max(mul(BT709_TO_BT2020, nits), 0.f));
     return mul(BT2020_TO_BT709, PqToNits(plane.rgb + under * (1.f - plane.a)));
   }
-  if (decode == DECODE_G10_P709) {
+  if (kind == DECODE_G10_P709) {
     return plane.rgb * 80.f + nits * (1.f - plane.a);
   }
   float3 under = nits / ui_white;
-  if (decode == DECODE_G22_P2020) under = mul(BT709_TO_BT2020, under);
+  if (kind == DECODE_G22_P2020) under = mul(BT709_TO_BT2020, under);
   float3 blended = plane.rgb + SignPow(under, 1.f / sdr_gamma) * (1.f - plane.a);
-  return DecodeLinear(blended, decode) * ui_white;
+  return DecodeLinear(blended, kind) * ui_white;
 }
 
 struct Corner {
@@ -151,11 +211,9 @@ float4 composite(Corner c) : SV_Target {
   if (over_count > 0) nits = Over(nits, planes[1].Sample(stretch, c.uv), over_decode0);
   if (over_count > 1) nits = Over(nits, planes[2].Sample(stretch, c.uv), over_decode1);
   if (output == OUTPUT_SDR) {
-    float3 relative = nits / paper_white;
-    if (tonemap == TONEMAP_PSYCHOV) {
-      relative = renodx::tonemap::psychov::psychotm_test17(relative, 1.f);
-    }
-    return float4(SignPow(saturate(relative), 1.f / sdr_gamma), 1.f);
+    // The picture is in SDR's range already (`Picture`), and the planes
+    // over it at its white (`crate::hdr` gives ui_white as paper_white).
+    return float4(SignPow(saturate(nits / paper_white), 1.f / sdr_gamma), 1.f);
   }
   float3 bt2020 = mul(BT709_TO_BT2020, nits);
   return float4(NitsToPq(max(bt2020, 0.f)), 1.f);

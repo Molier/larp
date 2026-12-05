@@ -12273,12 +12273,16 @@ impl Host {
     /// largest of them. The title has handed them to the display, which
     /// on the host is the common layout (`crate::barriers`): the copy and
     /// the draws read them there, bracketed like any of the layer's own at
-    /// a submission if they are not. `None` if nothing was shown; else, in
-    /// diagnostics builds, whether the frame was black.
+    /// a submission if they are not. `spaces` are the colour spaces
+    /// (`DXGI_COLOR_SPACE_TYPE`) the title presents them in, `shown`'s first
+    /// and then each of `over`'s, for HDR output (`crate::hdr`). `None` if
+    /// nothing was shown; else, in diagnostics builds, whether the frame was
+    /// black.
     pub(crate) fn present(
         &self,
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
+        spaces: &[u32],
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
@@ -12291,9 +12295,11 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        let space_of = |i: usize| spaces.get(i).copied().unwrap_or(0);
+        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32, u32)> = over
             .iter()
-            .filter_map(|plane| {
+            .enumerate()
+            .filter_map(|(i, plane)| {
                 // SAFETY: a live resource.
                 let of = unsafe { plane.texture.GetDesc() };
                 let Some(viewed) = swap_format(of.Format) else {
@@ -12303,7 +12309,7 @@ impl Host {
                     }
                     return None;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
+                Some((&**plane, viewed, of.Width as u32, of.Height, space_of(i + 1)))
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
@@ -12381,7 +12387,20 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], picture_format, format, read_now) {
+        // The colour spaces of what is laid: the picture's, then the planes'.
+        let laid_in: Vec<u32> = std::iter::once(space_of(0)).chain(over.iter().map(|plane| plane.4)).collect();
+        if crate::dlssfg::present(
+            self,
+            &p.swap_chain,
+            shown,
+            &laid,
+            &laid_in,
+            [own.0, own.1],
+            [width, height],
+            picture_format,
+            format,
+            read_now,
+        ) {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -12439,8 +12458,8 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if hdr {
-                    let planes: Vec<(&ID3D12Resource, DXGI_FORMAT)> = std::iter::once((texture, picture_format))
-                        .chain(over.iter().map(|plane| (&plane.0.texture, plane.1)))
+                    let planes: Vec<crate::hdr::Plane> = std::iter::once((texture, picture_format, space_of(0)))
+                        .chain(over.iter().map(|plane| (&plane.0.texture, plane.1, plane.4)))
                         .collect();
                     crate::hdr::record(self, list, &back, [width, height], format, &planes);
                 } else {

@@ -1014,9 +1014,8 @@ extern "system" fn present(
                 Some(copy)
             })
             .collect();
-        crate::hdr::presented(&spaces);
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let shown = host.present(&texture, &over, &spaces, frame);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
@@ -1043,7 +1042,7 @@ fn plane_order(all: &[Plane]) -> Vec<usize> {
     if !crate::hdr::active() {
         return order;
     }
-    let hdr = |p: &Plane| matches!(p.colour_space, 1 | 12 | 13);
+    let hdr = |p: &Plane| crate::hdr::space_is_hdr(p.colour_space);
     if let Some(at) = all.iter().position(hdr)
         && at > 0
         && !hdr(&all[0])
