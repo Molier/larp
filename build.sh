@@ -22,6 +22,9 @@ Environment variables:
   DXC=/path/to/dxc                     Explicit DXC compiler path
   DXC_FETCH=0                          Disable automatic DXC download (default: 1)
   DXC_DIR=/path/to/dxc                 Directory for downloaded DXC (default: ./deps/dxc)
+  D3DCOMPILER_FETCH=0                  Disable automatic native d3dcompiler_47.dll fetch (default: 1)
+  D3DCOMPILER_DIR=/path/to/dir         Directory for d3dcompiler_47.dll (default: ./deps)
+  D3DCOMPILER_VERSION=10.0.26100.7705  Microsoft.Windows.SDK.CPP NuGet version to extract
   PROFILE=release|diag                 Build profile (default: release)
 EOF
 }
@@ -33,6 +36,8 @@ DXC_DIR="${DXC_DIR:-$HERE/deps/dxc}"
 DXC_ASSET="${DXC_ASSET:-linux_dxc_2026_11_25.x86_x64.tar.gz}"
 DXC_SHA256="${DXC_SHA256:-71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005}"
 DXC_URL="${DXC_URL:-https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/$DXC_ASSET}"
+D3DCOMPILER_VERSION="${D3DCOMPILER_VERSION:-10.0.26100.7705}"
+D3DCOMPILER_DIR="${D3DCOMPILER_DIR:-$HERE/deps}"
 DEPLOY_DIR=""
 
 while [ $# -gt 0 ]; do
@@ -183,6 +188,18 @@ install_archive() {
   mv "$tmp" "$dir"
 }
 
+# Verify a file is a 64-bit Windows PE (COFF machine 0x8664)
+is_pe64() {
+  local f="$1" mz off machine
+  [ -f "$f" ] || return 1
+  mz="$(od -An -tx2 -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [ "$mz" = "5a4d" ] || return 1
+  off="$(od -An -tu4 -j60 -N4 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [[ "$off" =~ ^[0-9]+$ ]] || return 1
+  machine="$(od -An -tx2 -j$((off + 4)) -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [ "$machine" = "8664" ]
+}
+
 fetch_sdk() {
   if [ "${MSVC_SDK_FETCH:-1}" = "0" ]; then
     return 1
@@ -283,6 +300,67 @@ fetch_dxc() {
   install_archive "$archive" "$DXC_SHA256" "$DXC_DIR" 0 bin/dxc lib/libdxcompiler.so
 }
 
+# Fetch the native Microsoft x64 d3dcompiler_47.dll used for larp.exe's host ray-tracing
+# shaders. Wine's builtin compiler cannot compile RWByteAddressBuffer Load4/Load/
+# InterlockedAdd, which turns host ray tracing off and degrades lighting at runtime.
+# The DLL is extracted from the official Microsoft.Windows.SDK.CPP NuGet package.
+fetch_d3dcompiler() {
+  local dest="$D3DCOMPILER_DIR/d3dcompiler_47.dll" existing
+  for existing in "$dest" "$HERE/bin/d3dcompiler_47.dll"; do
+    if is_pe64 "$existing"; then
+      printf '%s\n' "$existing"
+      return 0
+    fi
+  done
+  if [ "${D3DCOMPILER_FETCH:-1}" = "0" ]; then
+    return 1
+  fi
+
+  local version="$D3DCOMPILER_VERSION"
+  local asset="microsoft.windows.sdk.cpp.$version.nupkg"
+  local sha="${D3DCOMPILER_SHA256:-ff455660bee071a744715a9665666fa29c07681579d3d815959a9eec5a556424}"
+  local url="${D3DCOMPILER_URL:-https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/$version/$asset}"
+  local archive="$HERE/cache/d3dcompiler/$asset"
+  local member="c/Redist/D3D/x64/d3dcompiler_47.dll"
+  local actual tmp
+
+  if [ ! -f "$archive" ] || [ "$(sha256_of "$archive" 2>/dev/null || true)" != "$sha" ]; then
+    echo "Downloading native d3dcompiler_47.dll (Microsoft.Windows.SDK.CPP $version)..." >&2
+    download "$url" "$archive" || {
+      echo "error: failed to download $url" >&2
+      return 1
+    }
+  fi
+  actual="$(sha256_of "$archive" 2>/dev/null || true)"
+  if [ "$actual" != "$sha" ]; then
+    rm -f "$archive"
+    echo "error: d3dcompiler NuGet archive checksum mismatch (expected $sha, got ${actual:-none})" >&2
+    return 1
+  fi
+
+  mkdir -p "$D3DCOMPILER_DIR" || return 1
+  tmp="$D3DCOMPILER_DIR/.d3dcompiler_47.dll.partial.$$"
+  rm -f "$tmp"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -p "$archive" "$member" > "$tmp" 2>/dev/null || true
+  elif command -v bsdtar >/dev/null 2>&1; then
+    bsdtar -xOf "$archive" "$member" > "$tmp" 2>/dev/null || true
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' \
+      "$archive" "$member" > "$tmp" 2>/dev/null || true
+  else
+    echo "error: unzip, bsdtar, or python3 is required to extract d3dcompiler_47.dll" >&2
+    return 1
+  fi
+  if [ ! -s "$tmp" ] || ! is_pe64 "$tmp"; then
+    rm -f "$tmp"
+    echo "error: $asset did not contain a 64-bit $member" >&2
+    return 1
+  fi
+  mv -f "$tmp" "$dest" || return 1
+  printf '%s\n' "$dest"
+}
+
 if [ -n "${MSVC_SDK:-}" ] && [ ! -d "$MSVC_SDK" ]; then
   echo "error: MSVC_SDK='$MSVC_SDK' is not a directory" >&2
   exit 1
@@ -365,6 +443,15 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   fi
 fi
 
+D3DCOMPILER_DLL="$(fetch_d3dcompiler || true)"
+if [ -n "$D3DCOMPILER_DLL" ]; then
+  echo "Using native d3dcompiler_47: $D3DCOMPILER_DLL" >&2
+elif [ "${D3DCOMPILER_FETCH:-1}" = "0" ]; then
+  echo "warning: D3DCOMPILER_FETCH=0 and no native d3dcompiler_47.dll was found; host ray tracing will be disabled at runtime" >&2
+else
+  echo "warning: could not fetch a native d3dcompiler_47.dll; host ray tracing will be disabled at runtime (put it in deps/ or bin/, or set D3DCOMPILER_47=/path/to/d3dcompiler_47.dll at launch)" >&2
+fi
+
 unset RUSTFLAGS
 export CARGO_BUILD_TARGET=x86_64-pc-windows-msvc
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
@@ -413,4 +500,10 @@ if [ -n "$DEPLOY_DIR" ]; then
   mkdir -p "$DEPLOY_DIR"
   install -m 0755 "$OUT_BIN" "$DEPLOY_DIR/larp.exe"
   echo "Deployed to: $DEPLOY_DIR/larp.exe"
+  if [ -n "${D3DCOMPILER_DLL:-}" ] && [ -f "$D3DCOMPILER_DLL" ]; then
+    if [ ! "$D3DCOMPILER_DLL" -ef "$DEPLOY_DIR/d3dcompiler_47.dll" ]; then
+      install -m 0644 "$D3DCOMPILER_DLL" "$DEPLOY_DIR/d3dcompiler_47.dll"
+    fi
+    echo "Deployed to: $DEPLOY_DIR/d3dcompiler_47.dll"
+  fi
 fi
