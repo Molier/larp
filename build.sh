@@ -13,6 +13,10 @@ clang-cl, lld-link, llvm-lib, and a Windows/MSVC SDK sysroot.
 
 Environment variables:
   MSVC_SDK=/path/to/msvc               Path to MSVC + Windows SDK sysroot
+  MSVC_SDK_FETCH=0                     Disable automatic SDK download (default: 1)
+  XWIN=/path/to/xwin                   Use an existing xwin binary
+  XWIN_VERSION=0.10.0                  xwin release to download
+  XWIN_CACHE_DIR=/path/to/cache        xwin download/cache directory
   SHADER_REPLACE_DIR=/path/to/dir      Precompiled shader-replace dir when dxc is unavailable
   DXC=/path/to/dxc                     Explicit DXC compiler path
   PROFILE=release|diag                 Build profile (default: release)
@@ -20,6 +24,7 @@ EOF
 }
 
 PROFILE="${PROFILE:-release}"
+XWIN_VERSION="${XWIN_VERSION:-0.10.0}"
 DEPLOY_DIR=""
 
 while [ $# -gt 0 ]; do
@@ -54,8 +59,11 @@ done
 
 find_sdk() {
   if [ -n "${MSVC_SDK:-}" ]; then
-    [ -d "$MSVC_SDK" ] && (cd "$MSVC_SDK" && pwd)
-    return 0
+    if [ -d "$MSVC_SDK" ]; then
+      (cd "$MSVC_SDK" && pwd)
+      return 0
+    fi
+    return 1
   fi
   for cand in \
     "$HERE/deps/msvc" \
@@ -69,9 +77,109 @@ find_sdk() {
   return 1
 }
 
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+download() {
+  local url="$1" out="$2" part="$2.part.$$"
+  mkdir -p "$(dirname "$out")"
+  rm -f "$part"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 3 --connect-timeout 20 -o "$part" "$url" || { rm -f "$part"; return 1; }
+  elif command -v wget >/dev/null 2>&1; then
+    wget -O "$part" "$url" || { rm -f "$part"; return 1; }
+  else
+    echo "error: curl or wget is required to fetch the MSVC/Windows SDK" >&2
+    return 1
+  fi
+  mv "$part" "$out"
+}
+
+fetch_sdk() {
+  if [ "${MSVC_SDK_FETCH:-1}" = "0" ]; then
+    return 1
+  fi
+  if ! command -v tar >/dev/null 2>&1; then
+    echo "error: tar is required to unpack xwin" >&2
+    return 1
+  fi
+
+  local arch xwin_arch want url archive actual xwin_bin out tmp
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|amd64)
+      xwin_arch="x86_64-unknown-linux-musl"
+      want="${XWIN_SHA256:-d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88}"
+      ;;
+    aarch64|arm64)
+      xwin_arch="aarch64-unknown-linux-musl"
+      want="${XWIN_SHA256:-6d56d28537a86f37aa3d041318898f25ee3100c6b6ec332ad873c28faf37be23}"
+      ;;
+    *)
+      echo "error: no xwin build for '$arch'; set MSVC_SDK=/path/to/msvc" >&2
+      return 1
+      ;;
+  esac
+
+  XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$HERE/cache/xwin}"
+  mkdir -p "$XWIN_CACHE_DIR/bin" "$XWIN_CACHE_DIR/downloads"
+
+  xwin_bin="${XWIN:-$XWIN_CACHE_DIR/bin/xwin}"
+  if [ ! -x "$xwin_bin" ]; then
+    archive="$XWIN_CACHE_DIR/downloads/xwin-$XWIN_VERSION-$xwin_arch.tar.gz"
+    url="https://github.com/Jake-Shadle/xwin/releases/download/$XWIN_VERSION/xwin-$XWIN_VERSION-$xwin_arch.tar.gz"
+    if [ ! -f "$archive" ] || [ "$(sha256_of "$archive" 2>/dev/null || true)" != "$want" ]; then
+      echo "Downloading xwin $XWIN_VERSION ($xwin_arch)..." >&2
+      download "$url" "$archive" || {
+        echo "error: failed to download $url" >&2
+        return 1
+      }
+    fi
+    actual="$(sha256_of "$archive" 2>/dev/null || true)"
+    if [ "$actual" != "$want" ]; then
+      rm -f "$archive"
+      echo "error: xwin archive checksum mismatch (expected $want, got ${actual:-none})" >&2
+      return 1
+    fi
+    echo "Extracting xwin..." >&2
+    rm -rf "$XWIN_CACHE_DIR/bin"
+    mkdir -p "$XWIN_CACHE_DIR/bin"
+    tar -xzf "$archive" -C "$XWIN_CACHE_DIR/bin" --strip-components=1 || return 1
+    xwin_bin="$XWIN_CACHE_DIR/bin/xwin"
+  fi
+
+  out="$HERE/deps/msvc"
+  tmp="$HERE/deps/.msvc.partial.$$"
+  mkdir -p "$HERE/deps"
+  rm -rf "$tmp"
+  echo "Fetching MSVC + Windows SDK into $out (first run downloads several hundred MB)..." >&2
+  if ! "$xwin_bin" --accept-license \
+      --cache-dir "$XWIN_CACHE_DIR/downloads" \
+      splat --use-winsysroot-style --preserve-ms-arch-notation \
+      --output "$tmp"; then
+    rm -rf "$tmp"
+    echo "error: xwin failed to prepare the MSVC/Windows SDK" >&2
+    return 1
+  fi
+  rm -rf "$out"
+  mv "$tmp" "$out"
+}
+
 SDK="$(find_sdk || true)"
+if [ -z "$SDK" ]; then
+  if fetch_sdk; then
+    SDK="$(find_sdk || true)"
+  fi
+fi
 if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
-  echo "error: could not find MSVC/Windows SDK sysroot. Set MSVC_SDK=/path/to/msvc (e.g. xwin)." >&2
+  echo "error: could not find MSVC/Windows SDK sysroot. Set MSVC_SDK=/path/to/msvc, or allow automatic fetch with MSVC_SDK_FETCH=1." >&2
   exit 1
 fi
 

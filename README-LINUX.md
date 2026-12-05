@@ -16,7 +16,10 @@ This fork integrates the Linux / AMD RADV / PlayStation controller / phone-call 
 Requirements:
 - Rust toolchain matching `rust-toolchain.toml` with target `x86_64-pc-windows-msvc`
 - `clang-cl`, `lld-link`, `llvm-lib`
-- An MSVC + Windows SDK sysroot (for example fetched with `xwin`), pointed to via `MSVC_SDK=/path/to/msvc` (or placed in `./deps/msvc`)
+- An MSVC + Windows SDK sysroot. If one is not found, `build.sh` downloads it with
+  [`xwin`](https://github.com/Jake-Shadle/xwin) into `./deps/msvc` on the first build.
+  Point `MSVC_SDK=/path/to/msvc` at an existing sysroot instead, or set
+  `MSVC_SDK_FETCH=0` to disable the automatic download.
 - Either native `dxc` or precompiled `shader-replace/` assets (`SHADER_REPLACE_DIR=/path/to/shader-replace` or `../bin/shader-replace`)
 
 Build release binary:
