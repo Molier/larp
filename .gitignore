@@ -7,7 +7,6 @@ data/
 logs/
 game-dir.txt
 options.ini
-vkd3d-proton/
 bin/
 fsr4/
 deps/

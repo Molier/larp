@@ -79,10 +79,19 @@ The package is under the [Windows SDK licence](https://aka.ms/WinSDKLicenseURL),
 
 ### AMD RADV `vkd3d-proton` Patches
 
-For AMD GPUs on Mesa RADV, apply the two patches in `patches/` to `vkd3d-proton` and its `subprojects/dxil-spirv` submodule and place the resulting 64-bit `d3d12.dll` and `d3d12core.dll` in `vkd3d-proton/` next to `launch-linux.sh`:
+`vkd3d-proton/` next to `launch-linux.sh` holds a prebuilt 64-bit `d3d12.dll` and `d3d12core.dll`, which the launcher installs into the prefix. They are [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) at commit `71cae091b065` (its `subprojects/dxil-spirv` at `b540c8a2484e`) with the two patches in `patches/`, which AMD GPUs on Mesa RADV need:
 
 - `patches/vkd3d-proton-wave32.patch` — Caps `WaveLaneCountMax` to 32 when `VKD3D_FORCE_WAVE32=1` so `larp.exe` uses Wave32 compute paths instead of dropping compute shaders.
 - `patches/dxil-spirv-typed-uav-coherence.patch` — Marks typed UAV buffers coherent to avoid RADV face-network / skinning corruption.
+
+vkd3d-proton is under the LGPL 2.1 (`vkd3d-proton/LICENSE`). To build the two DLLs yourself, check out that commit with its submodules, apply `patches/vkd3d-proton-wave32.patch` at the top and `patches/dxil-spirv-typed-uav-coherence.patch` in `subprojects/dxil-spirv`, then:
+
+```bash
+meson setup --cross-file build-win64.txt --buildtype release --strip \
+  --prefix "$PWD/inst" --bindir x64 --libdir x64 build-x64
+ninja -C build-x64 install
+cp inst/x64/d3d12.dll inst/x64/d3d12core.dll /path/to/larp-linux/vkd3d-proton/
+```
 
 The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched` (from `vkd3d-proton/`), `stock` (Proton's own) or `none`. Without the patched build `VKD3D_FORCE_WAVE32` does nothing, the `Launching` line says so, and on a machine with an AMD GPU the launcher warns.
 
