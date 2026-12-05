@@ -53,7 +53,20 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    // The title still requests a 60 Hz device clock even when a lower or
+    // higher frame rate is selected (`LARP_FRAME_RATE`): below 60 Hz the
+    // real, longer tick is used instead (30/40 => 33.3/25 ms); above 60 Hz
+    // the faster tick is used (ported from upstream PR #183, widened here
+    // to also cover sub-60 rates so 30/40 give real ticks, not 16.667 ms).
+    let selected = std::env::var("LARP_FRAME_RATE")
+        .ok()
+        .and_then(|rate| rate.trim().parse::<u32>().ok())
+        .filter(|&rate| (30..=1000).contains(&rate) && interval <= SIXTIETH)
+        .map_or(interval, |rate| {
+            let real = Duration::from_secs(1) / rate;
+            if rate >= 60 { interval.min(real) } else { interval.max(real) }
+        });
+    tracing::info!(?interval, ?selected, "frame interval: requested and selected");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -62,7 +75,7 @@ pub(crate) extern "system" fn set_interval(
         .unwrap_or(0);
     *clock() = Some(Clock {
         start: Instant::now(),
-        interval,
+        interval: selected,
         first,
     });
     S_OK
