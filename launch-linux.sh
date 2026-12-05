@@ -646,6 +646,22 @@ if [ -n "$LOCK_FD" ]; then
   exec {LOCK_FD}>&-
 fi
 
+# A launch via a Steam (non-Steam-game) shortcut injects its own Fossilize capture layer
+# (ENABLE_VK_LAYER_VALVE_steam_fossilize_1=1, STEAM_FOSSILIZE_DUMP_PATH=...) and its
+# own MESA_SHADER_CACHE_DIR/MAX_SIZE (Steam's shadercache, usually 5G), which an
+# inherited ${VAR:-default} below would keep. The Fossilize layer re-records every
+# one of larp's ~83,600 recreated pipelines on each boot (a ~244 MB .foz dump per
+# run, Steam's own, never read back here) and costs CPU per pipeline creation for
+# no benefit; Steam's cache override starves larp's own Mesa shader cache of its
+# directory and size. Both are undone unless LARP_KEEP_STEAM_MESA_CACHE=1 asks to
+# keep Steam's cache (the Fossilize layer is always disabled; it is never useful
+# to this launcher).
+export DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1
+for k in $(env | grep -o '^STEAM_FOSSILIZE_[A-Z0-9_]*' || true); do unset "$k"; done
+if [ "${LARP_KEEP_STEAM_MESA_CACHE:-0}" != "1" ]; then
+  unset MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE
+fi
+
 # Vulkan / Mesa / vkd3d-proton settings
 export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$HERE/cache/mesa}"
 export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
