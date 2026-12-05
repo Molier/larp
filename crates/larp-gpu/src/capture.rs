@@ -410,18 +410,22 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`]: 8-bit colour as it is, and a
+/// 10-bit picture as 8-bit, the HDR10 back buffer of HDR output
+/// (`crate::hdr`) rolled off to SDR as a whole (the interface with it: its
+/// white is saved below white, where the SDR the pass writes keeps it).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+    let (bgra, ten) = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => (false, false),
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => (true, false),
+        DXGI_FORMAT_R10G10B10A2_UNORM => (false, true),
         other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
+            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit or 10-bit colour");
             return;
         }
     };
@@ -432,11 +436,36 @@ pub(crate) fn save_read_back(
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        // The buffer ends with the last row's texels, not its padding.
+        let len = f.RowPitch as usize * (f.Height as usize).saturating_sub(1) + f.Width as usize * 4;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if ten {
+            let eight = ten_to_eight(f.Width as usize, f.Height as usize, f.RowPitch as usize, rows);
+            save(frame, f.Width, f.Height, f.Width as usize * 4, false, &eight);
+        } else {
+            save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        }
         buffer.Unmap(0, None);
     }
+}
+
+/// Rows of `R10G10B10A2` texels as rows of 8-bit RGBA without padding: PQ
+/// rolled off to SDR where the texels are the HDR10 back buffer's, else
+/// each colour's upper eight bits.
+fn ten_to_eight(width: usize, height: usize, pitch: usize, rows: &[u8]) -> Vec<u8> {
+    let to_sdr = crate::hdr::back_is_pq().then(crate::hdr::ToSdr::new);
+    let mut eight = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for texel in rows[y * pitch..][..width * 4].chunks_exact(4) {
+            let v = u32::from_le_bytes([texel[0], texel[1], texel[2], texel[3]]);
+            let [r, g, b] = match &to_sdr {
+                Some(to_sdr) => to_sdr.rgb8(v),
+                None => [v, v >> 10, v >> 20].map(|c| ((c & 0x3FF) >> 2) as u8),
+            };
+            eight.extend([r, g, b, 255]);
+        }
+    }
+    eight
 }
 
 #[cfg(feature = "diagnostics")]

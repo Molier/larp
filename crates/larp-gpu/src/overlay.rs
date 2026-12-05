@@ -489,6 +489,8 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
         }
     };
     let codes = if texel == Texel::Pq10 { crate::hdr::panel_codes() } else { [0; 256] };
+    // The last colour that was not a grey, and its texel: a panel has few.
+    let mut coloured = (u32::MAX, 0u32);
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -511,8 +513,18 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Pq10 => {
-                        let pq = |v: u8| u32::from(codes[usize::from(v)]);
-                        let v = pq(r) | pq(g) << 10 | pq(b) << 20 | 3 << 30;
+                        // A grey by the table; a colour moved to BT.2020's
+                        // primaries first (`crate::hdr::panel_colour`).
+                        let v = if r == g && g == b {
+                            let code = u32::from(codes[usize::from(r)]);
+                            code | code << 10 | code << 20 | 3 << 30
+                        } else {
+                            let key = u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16;
+                            if coloured.0 != key {
+                                coloured = (key, crate::hdr::panel_colour(r, g, b));
+                            }
+                            coloured.1
+                        };
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
@@ -554,11 +566,13 @@ mod copy {
     use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
-    /// back buffer's format, for one output, and the number of the panel in
-    /// it. A changed panel is drawn into a new buffer; the one before lives
-    /// on with the lists that copy from it.
+    /// back buffer's format, for one output (its size and format, and what
+    /// the texels hold in that format: [`Texel`], and under HDR output the
+    /// interface's white, `crate::hdr::panel_look`), and the number of the
+    /// panel in it. A changed panel is drawn into a new buffer; the one
+    /// before lives on with the lists that copy from it.
     struct Drawn {
-        output: (u32, u32, i32),
+        output: (u32, u32, i32, Texel, u32),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
@@ -630,7 +644,7 @@ mod copy {
         place: Place,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let output = (width, height, format.0);
+        let output = (width, height, format.0, texel, crate::hdr::panel_look());
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }

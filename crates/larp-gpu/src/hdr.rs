@@ -754,11 +754,9 @@ pub(crate) fn record(
     true
 }
 
-/// The 10-bit codes of the 8-bit sRGB values of the layer's own panels
+/// The 10-bit codes of the 8-bit grey values of the layer's own panels
 /// (`crate::overlay`) in the HDR10 back buffer: their white at the
-/// interface's white. The panels' colours are not moved to BT.2020's
-/// primaries (their greys and white are exact; their few colours a little
-/// more saturated).
+/// interface's white. A colour that is not a grey goes by [`panel_colour`].
 pub(crate) fn panel_codes() -> [u16; 256] {
     static CODES: Mutex<Option<(u32, [u16; 256])>> = Mutex::new(None);
     let white = look().ui_white;
@@ -777,20 +775,124 @@ pub(crate) fn panel_codes() -> [u16; 256] {
     codes
 }
 
+/// BT.709 primaries to BT.2020's, linear light (the shader's matrix).
+const BT709_TO_BT2020: [[f32; 3]; 3] =
+    [[0.627_403_9, 0.329_283, 0.043_313_1], [0.069_097_3, 0.919_540_4, 0.011_362_3], [0.016_391_4, 0.088_013_3, 0.895_595_3]];
+/// And back.
+const BT2020_TO_BT709: [[f32; 3]; 3] =
+    [[1.660_491, -0.587_641_1, -0.072_849_9], [-0.124_550_5, 1.132_899_9, -0.008_349_4], [-0.018_150_8, -0.100_578_9, 1.118_729_7]];
+
+fn mul(m: &[[f32; 3]; 3], c: [f32; 3]) -> [f32; 3] {
+    [0usize, 1, 2].map(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2])
+}
+
+/// The texel of the HDR10 back buffer (ten bits a colour of PQ, BT.2020, the
+/// two alpha bits set) for a panel's 8-bit sRGB colour, its white at the
+/// interface's white.
+pub(crate) fn panel_colour(r: u8, g: u8, b: u8) -> u32 {
+    let white = look().ui_white;
+    let linear = [r, g, b].map(|v| (f32::from(v) / 255.0).powf(SDR_GAMMA));
+    let [r, g, b] = mul(&BT709_TO_BT2020, linear).map(|v| (pq(v.max(0.0) * white) * 1023.0).round() as u32);
+    r | g << 10 | b << 20 | 3 << 30
+}
+
+/// What the encoding of the layer's panels in an `R10G10B10A2` back buffer
+/// goes by beside its format: a panel drawn for one is drawn again for
+/// another (`crate::overlay`).
+pub(crate) fn panel_look() -> u32 {
+    if back_is_pq() { look().ui_white.to_bits() } else { 0 }
+}
+
 /// Whether the back buffer holds PQ: the layer's panels are encoded so.
 pub(crate) fn back_is_pq() -> bool {
     active() && HDR10.load(Ordering::Relaxed)
 }
 
+const PQ_M1: f32 = 0.159_301_76;
+const PQ_M2: f32 = 78.843_75;
+const PQ_C1: f32 = 0.835_937_5;
+const PQ_C2: f32 = 18.851_562;
+const PQ_C3: f32 = 18.6875;
+
 /// ST 2084: nits to a code value in [0, 1].
 fn pq(nits: f32) -> f32 {
-    const M1: f32 = 0.159_301_76;
-    const M2: f32 = 78.843_75;
-    const C1: f32 = 0.835_937_5;
-    const C2: f32 = 18.851_562;
-    const C3: f32 = 18.6875;
-    let y = (nits / 10000.0).clamp(0.0, 1.0).powf(M1);
-    ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2)
+    let y = (nits / 10000.0).clamp(0.0, 1.0).powf(PQ_M1);
+    ((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y)).powf(PQ_M2)
+}
+
+/// ST 2084: a code value in [0, 1] to nits.
+fn pq_nits(code: f32) -> f32 {
+    let p = code.clamp(0.0, 1.0).powf(1.0 / PQ_M2);
+    ((p - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * p)).powf(1.0 / PQ_M1) * 10000.0
+}
+
+/// The shader's `RollOff`: an HDR colour relative to its SDR white, at most
+/// `top`, into SDR's range.
+fn roll_off(c: [f32; 3], top: f32) -> [f32; 3] {
+    const KNEE: f32 = 0.5;
+    let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    if y.is_nan() || y <= 0.0 {
+        return [0.0; 3];
+    }
+    let mut mapped = y;
+    if y > KNEE && top > 1.0 {
+        let span = 1.0 - KNEE;
+        let x = (y - KNEE) / span;
+        let w = (top - KNEE) / span;
+        mapped = KNEE + span * x * (1.0 + x / (w * w)) / (1.0 + x);
+    }
+    let mapped = mapped.min(1.0);
+    let scaled = c.map(|v| v * (mapped / y));
+    let hi = scaled[0].max(scaled[1]).max(scaled[2]);
+    let lo = scaled[0].min(scaled[1]).min(scaled[2]);
+    let mut keep = 1.0f32;
+    if hi > 1.0 {
+        keep = keep.min((1.0 - mapped) / (hi - mapped));
+    }
+    if lo < 0.0 {
+        keep = keep.min(mapped / (mapped - lo));
+    }
+    scaled.map(|v| mapped + (v - mapped) * keep)
+}
+
+/// The HDR10 back buffer's texels as 8-bit SDR, for a saved frame
+/// (`crate::capture`): the whole frame as it was written, the interface
+/// with it, rolled off as the pass rolls off the picture where the swap
+/// chain is SDR. Not what that SDR would have been: there the interface is
+/// laid over the picture after the roll-off and keeps its white, which
+/// cannot be told from the picture's here.
+pub(crate) struct ToSdr {
+    /// A 10-bit PQ code's nits.
+    nits: Box<[f32; 1024]>,
+    /// The 8-bit gamma code of a linear value in [0, 1], by its square root.
+    codes: Box<[u8; 4096]>,
+    paper_white: f32,
+    top: f32,
+}
+
+impl ToSdr {
+    pub(crate) fn new() -> Self {
+        let l = look();
+        let mut nits = Box::new([0.0; 1024]);
+        for (i, n) in nits.iter_mut().enumerate() {
+            *n = pq_nits(i as f32 / 1023.0);
+        }
+        let mut codes = Box::new([0; 4096]);
+        for (i, code) in codes.iter_mut().enumerate() {
+            let root = i as f32 / 4095.0;
+            *code = ((root * root).powf(1.0 / SDR_GAMMA) * 255.0).round() as u8;
+        }
+        // PsychoV's picture is below the peak already; rolled off the same,
+        // it is a little darker than shown.
+        ToSdr { nits, codes, paper_white: l.paper_white, top: l.peak.max(l.ui_white) / l.paper_white }
+    }
+
+    /// An `R10G10B10A2` texel of the back buffer as 8-bit red, green, blue.
+    pub(crate) fn rgb8(&self, texel: u32) -> [u8; 3] {
+        let bt2020 = [texel, texel >> 10, texel >> 20].map(|v| self.nits[(v & 0x3FF) as usize]);
+        let relative = mul(&BT2020_TO_BT709, bt2020).map(|v| v / self.paper_white);
+        roll_off(relative, self.top).map(|v| self.codes[(v.clamp(0.0, 1.0).sqrt() * 4095.0).round() as usize])
+    }
 }
 
 #[cfg(test)]
@@ -804,6 +906,14 @@ mod tests {
         assert!((pq(100.0) - 0.508).abs() < 0.001);
         assert!((pq(203.0) - 0.58).abs() < 0.001);
         assert!((pq(10000.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pq_there_and_back() {
+        for nits in [0.01, 1.0, 100.0, 203.0, 1000.0, 4000.0, 10000.0] {
+            let back = pq_nits(pq(nits));
+            assert!((back - nits).abs() <= nits * 0.001, "{nits} came back as {back}");
+        }
     }
 
     #[test]
@@ -823,5 +933,26 @@ mod tests {
         assert_eq!(decode(13, ten), DECODE_G22_P709);
         assert!(space_is_hdr(12) && space_is_hdr(14) && space_is_hdr(1));
         assert!(!space_is_hdr(13) && !space_is_hdr(17) && !space_is_hdr(0));
+    }
+
+    #[test]
+    fn roll_off_keeps_the_low_and_lands_the_top_on_white() {
+        let top = 1000.0 / 203.0;
+        // Below the knee: as it is.
+        let low = roll_off([0.2, 0.3, 0.1], top);
+        assert!(low.iter().zip([0.2, 0.3, 0.1]).all(|(a, b)| (a - b).abs() < 1e-6));
+        // The top: white; and nothing above it.
+        assert!(roll_off([top; 3], top).iter().all(|v| (v - 1.0).abs() < 1e-4));
+        assert!(roll_off([2.0 * top; 3], top).iter().all(|v| (v - 1.0).abs() < 1e-4));
+        // Rising all the way, and inside the range for a saturated colour.
+        let mut last = 0.0;
+        for i in 1..=200 {
+            let y = top * i as f32 / 200.0;
+            let v = roll_off([y; 3], top)[0];
+            assert!(v >= last && v <= 1.0 + 1e-5, "{y} gave {v} after {last}");
+            last = v;
+        }
+        assert!(roll_off([4.0, -0.2, 0.1], top).iter().all(|v| (-1e-5..=1.0 + 1e-5).contains(v)));
+        assert_eq!(roll_off([0.0; 3], top), [0.0; 3]);
     }
 }
