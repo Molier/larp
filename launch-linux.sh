@@ -104,8 +104,6 @@ if [ -f "$HERE/vkd3d-proton/d3d12.dll" ] && [ -f "$HERE/vkd3d-proton/d3d12core.d
 elif [ -f "$HERE/vkd3d-proton/d3d12.dll" ] || [ -f "$HERE/vkd3d-proton/d3d12core.dll" ]; then
   echo "error: incomplete $HERE/vkd3d-proton/ directory (need both d3d12.dll and d3d12core.dll)" >&2
   exit 1
-else
-  echo "warning: $HERE/vkd3d-proton/{d3d12,d3d12core}.dll not present; using Proton's stock vkd3d-proton (AMD RADV users should apply patches/vkd3d-proton-wave32.patch + patches/dxil-spirv-typed-uav-coherence.patch)" >&2
 fi
 
 for vc_dll in msvcp140.dll vcruntime140.dll; do
@@ -234,6 +232,18 @@ install_if_changed() {
   fi
   rm -f "$tmp"
   echo "error: failed to install $src -> $dst" >&2
+  return 1
+}
+
+# Whether the machine has an AMD GPU (PCI vendor 0x1002, display class)
+has_amd_gpu() {
+  local dev
+  for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1002" ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in
+      0x03*) return 0 ;;
+    esac
+  done
   return 1
 }
 
@@ -445,7 +455,8 @@ if [ ! -s "$WINEPREFIX/system.reg" ] || [ ! -f "$SYS32/kernel32.dll" ] || [ "$PR
   fi
 fi
 
-# Install patched vkd3d-proton (Wave32 cap + TypedBuffer coherence face fix) if present
+# Install patched vkd3d-proton (Wave32 cap + TypedBuffer coherence face fix) if present.
+# VKD3D_PROTON_USED says which build went into the prefix; the log records it.
 if [ "$HAS_PATCHED_VKD3D" -eq 1 ]; then
   for vkd_dll in d3d12.dll d3d12core.dll; do
     if ! is_pe64 "$HERE/vkd3d-proton/$vkd_dll"; then
@@ -454,7 +465,9 @@ if [ "$HAS_PATCHED_VKD3D" -eq 1 ]; then
     fi
     install_if_changed "$HERE/vkd3d-proton/$vkd_dll" "$SYS32/$vkd_dll" 1
   done
+  VKD3D_PROTON_USED="patched ($HERE/vkd3d-proton)"
 else
+  VKD3D_PROTON_USED="none (the prefix's own d3d12)"
   # Fall back to Proton's 64-bit vkd3d-proton DLLs if available
   FOUND_PROTON_VKD3D=0
   for vkd_dir in \
@@ -466,11 +479,16 @@ else
       install_if_changed "$vkd_dir/d3d12.dll" "$SYS32/d3d12.dll" 1
       install_if_changed "$vkd_dir/d3d12core.dll" "$SYS32/d3d12core.dll" 1
       FOUND_PROTON_VKD3D=1
+      VKD3D_PROTON_USED="stock ($vkd_dir)"
       break
     fi
   done
   if [ "$FOUND_PROTON_VKD3D" -eq 0 ]; then
     echo "warning: could not find 64-bit vkd3d-proton d3d12.dll/d3d12core.dll in $PROTON; falling back to prefix/Wine builtin d3d12" >&2
+  fi
+  # The patches are for AMD on RADV; without them VKD3D_FORCE_WAVE32 does nothing.
+  if has_amd_gpu; then
+    echo "warning: the patched vkd3d-proton is not in $HERE/vkd3d-proton/. On an AMD GPU the build used instead leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Put the patched d3d12.dll and d3d12core.dll in $HERE/vkd3d-proton/ (see README-LINUX.md)." | tee -a "$LOG" >&2
   fi
 fi
 
@@ -624,6 +642,11 @@ export VKD3D_CONFIG="${VKD3D_CONFIG:-dxr11,no_descriptor_heap}"
 # Wave32 compute lowerings instead of dropping 4 compute shaders (including the face network).
 # Harmless on NVIDIA GPUs (already max=32). Set VKD3D_FORCE_WAVE32=0 to disable.
 export VKD3D_FORCE_WAVE32="${VKD3D_FORCE_WAVE32:-1}"
+# Only the patched build reads it.
+WAVE32_SHOWN="$VKD3D_FORCE_WAVE32"
+if [ "$HAS_PATCHED_VKD3D" -ne 1 ]; then
+  WAVE32_SHOWN="$VKD3D_FORCE_WAVE32 (no effect: vkd3d-proton is not the patched build)"
+fi
 
 # Wine's Wayland driver (WAYLAND=1), as Proton's own script sets it up for PROTON_ENABLE_WAYLAND:
 # a native Wayland window, which HDR output on a Wayland desktop needs (XWayland windows are
@@ -752,11 +775,12 @@ else
 fi
 
 cd "$HERE"
-echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, proton=$(basename "$PROTON"), wave32=$VKD3D_FORCE_WAVE32, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto})" | tee -a "$LOG"
+echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto})" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
 {
   echo "[launcher] proton=$PROTON"
   echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET"
+  echo "[launcher] vkd3d-proton=$VKD3D_PROTON_USED"
   echo "[launcher] dxgi=$DXGI_SRC"
   echo "[launcher] display=$WAYLAND_MODE hdr=${USER_HDR:-auto} peak=${USER_HDR_PEAK:-1000} paper_white=${USER_HDR_PAPER_WHITE:-203} tonemap=${USER_HDR_TONEMAP:-title} DXVK_HDR=${DXVK_HDR:-unset}"
   echo "[launcher] libvkd3d=${VKD3D_SRC:-none}"
@@ -779,7 +803,7 @@ if [ "$rc" -ne 0 ]; then
     echo ""
     echo "================================================================"
     echo "ERROR: larp.exe exited with code $rc after ${ELAPSED}s"
-    echo "Proton: $(basename "$PROTON") | NetNS: $NETNS_MODE | Wave32: $VKD3D_FORCE_WAVE32"
+    echo "Proton: $(basename "$PROTON") | NetNS: $NETNS_MODE | Wave32: $WAVE32_SHOWN"
     echo "----------------------------------------------------------------"
     if [ -z "$RUN_LOG" ]; then
       echo "(no output captured from larp.exe)"

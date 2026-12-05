@@ -84,6 +84,8 @@ For AMD GPUs on Mesa RADV, apply the two patches in `patches/` to `vkd3d-proton`
 - `patches/vkd3d-proton-wave32.patch` — Caps `WaveLaneCountMax` to 32 when `VKD3D_FORCE_WAVE32=1` so `larp.exe` uses Wave32 compute paths instead of dropping compute shaders.
 - `patches/dxil-spirv-typed-uav-coherence.patch` — Marks typed UAV buffers coherent to avoid RADV face-network / skinning corruption.
 
+The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched` (from `vkd3d-proton/`), `stock` (Proton's own) or `none`. Without the patched build `VKD3D_FORCE_WAVE32` does nothing, the `Launching` line says so, and on a machine with an AMD GPU the launcher warns.
+
 ---
 
 ## Runtime Switches
