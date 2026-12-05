@@ -300,6 +300,7 @@ dependencies = [
  "larp-tracy",
  "thiserror",
  "tracing",
+ "windows",
  "windows-sys",
 ]
 

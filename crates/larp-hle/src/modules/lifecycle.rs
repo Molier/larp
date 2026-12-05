@@ -301,6 +301,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    larp_loader::sony_pad::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.

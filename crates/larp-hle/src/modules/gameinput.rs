@@ -28,6 +28,7 @@ pub mod mouse;
 mod playstation;
 mod script;
 mod sdl;
+mod sony_hid;
 mod stats;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
@@ -806,7 +807,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(sony_hid::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;
