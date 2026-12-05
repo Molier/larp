@@ -15,6 +15,11 @@
 //! - `LARP_SONY_PAD=0`: disable native direct-HID Sony controller handling (use SDL/XInput).
 //! - `LARP_DUALSENSE_RUMBLE=0`: disable HID motor rumble (keeps pure 4-ch USB audio haptics
 //!   on DualSense; disables motor rumble on DualShock 4 as well).
+//!
+//! Once [`crate::haptics`] has the controller-speaker path in place
+//! (`LARP_SPEAKER`), every USB output report to a DualSense also carries the
+//! audio routing that unmutes its internal speaker, so no later light bar or
+//! trigger report can leave the speaker muted. Bluetooth carries no audio.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -162,6 +167,7 @@ static OUT: LazyLock<(Mutex<SharedOut>, Condvar)> = LazyLock::new(|| (Mutex::def
 static RUMBLE: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_KIND: AtomicU32 = AtomicU32::new(0);
 static HAPTICS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SPEAKER_ROUTING: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
 static STARTED: Once = Once::new();
@@ -176,7 +182,7 @@ fn running_under_wine() -> bool {
     }
 }
 
-fn env_var(suffix: &str) -> Option<String> {
+pub(crate) fn env_var(suffix: &str) -> Option<String> {
     std::env::var(format!("LARP_{suffix}"))
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -212,6 +218,24 @@ pub fn active_kind() -> Option<PadKind> {
 
 pub fn set_haptics_active(active: bool) {
     HAPTICS_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+/// Adds (or drops) the speaker audio routing on the DualSense's USB reports,
+/// and sends it now.
+pub(crate) fn set_speaker_routing(on: bool) {
+    SPEAKER_ROUTING.store(on, Ordering::Relaxed);
+    refresh_output();
+}
+
+/// Writes the current output report again, routing included.
+pub(crate) fn refresh_output() {
+    if !enabled() || STOPPING.load(Ordering::Relaxed) {
+        return;
+    }
+    let (lock, cv) = &*OUT;
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    s.asked = s.asked.wrapping_add(1);
+    cv.notify_one();
 }
 
 pub fn is_stopping() -> bool {
@@ -326,7 +350,7 @@ pub fn shutdown() {
             light_bar: Some(LIGHT_BAR_DEFAULT),
         };
         let mut seq = 0u8;
-        let _ = write_hid_report(h, dev.kind, dev.bluetooth, &reset, 0, 0, true, false, &mut seq);
+        let _ = write_hid_report(h, dev.kind, dev.bluetooth, &reset, 0, 0, true, false, false, &mut seq);
         // SAFETY: valid handle returned by `open_hidraw`.
         unsafe { CloseHandle(h) };
     }
@@ -457,8 +481,12 @@ fn build_dualsense_common(
     high: u8,
     send_rumble: bool,
     audio_haptics: bool,
+    speaker: bool,
 ) -> [u8; 47] {
     let mut c = [0u8; 47];
+    if speaker {
+        crate::pad_audio::apply_speaker_routing(&mut c);
+    }
     if low != 0 || high != 0 {
         c[0] |= 0x03;
         c[2] = high;
@@ -563,6 +591,7 @@ fn write_hid_report(
     high: u8,
     send_rumble: bool,
     audio_haptics: bool,
+    speaker: bool,
     seq: &mut u8,
 ) -> bool {
     match kind {
@@ -580,7 +609,8 @@ fn write_hid_report(
             }
         }
         PadKind::DualSense => {
-            let common = build_dualsense_common(out, low, high, send_rumble, audio_haptics);
+            let common =
+                build_dualsense_common(out, low, high, send_rumble, audio_haptics, speaker && !bluetooth);
             if bluetooth {
                 let mut r = [0u8; 78];
                 *seq = (*seq + 1) & 0x0F;
@@ -1029,6 +1059,9 @@ fn writer_thread() {
             let audio_haptics = dev.kind == PadKind::DualSense
                 && !dev.bluetooth
                 && HAPTICS_ACTIVE.load(Ordering::Relaxed);
+            let speaker = dev.kind == PadKind::DualSense
+                && !dev.bluetooth
+                && SPEAKER_ROUTING.load(Ordering::Relaxed);
             let low = if stopping { 0 } else { ((r >> 8) & 0xFF) as u8 };
             let high = if stopping { 0 } else { (r & 0xFF) as u8 };
             let was_rumbling = last_low != 0 || last_high != 0;
@@ -1043,6 +1076,7 @@ fn writer_thread() {
                 high,
                 rumble_changed || force_stop,
                 if force_stop { false } else { audio_haptics },
+                speaker,
                 &mut seq,
             ) {
                 // SAFETY: valid handle.
@@ -1156,5 +1190,17 @@ mod tests {
         assert_eq!((bt[6], bt[7]), (0x55, 0xAA));
         assert_eq!(&bt[8..11], &[0x11, 0x22, 0x33]);
         assert_eq!(u32::from_le_bytes(bt[74..78].try_into().unwrap()), crc32_bt(&bt[..74]));
+    }
+
+    #[test]
+    fn dualsense_common_carries_speaker_routing_only_when_asked() {
+        let out = Output { triggers: [None, None], light_bar: Some([255, 0, 255]) };
+        let plain = build_dualsense_common(&out, 0, 0, false, false, false);
+        assert_eq!((plain[0], plain[1]), (0x00, 0x04));
+        assert_eq!((plain[5], plain[7], plain[37]), (0, 0, 0));
+        let routed = build_dualsense_common(&out, 0, 0, false, false, true);
+        assert_eq!((routed[0], routed[1]), (0xa0, 0x84));
+        assert_eq!((routed[5], routed[7], routed[37]), (0x64, 0x30, 0x02));
+        assert_eq!(routed[44..47], [255, 0, 255]);
     }
 }

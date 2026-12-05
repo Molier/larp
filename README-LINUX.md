@@ -8,6 +8,7 @@ This fork integrates the Linux / AMD RADV / PlayStation controller / phone-call 
 4. **`feat/ps5-icons`** — Native PS5 controller picture (`platform.ttpf`) and Scaleform button prompt (`platform_ps5.input_icons.gfx`) overrides in `crates/larp-hle/src/modules/{ps5_icons,files,dstorage}.rs`, enabled when `LARP_DUALSENSE_ICONS_PATH` points at a directory containing those assets.
 5. **`feat/linux-launcher`** — Cross-compilation helper (`build.sh`), hardened Proton launcher (`launch-linux.sh` with `options.ini` support, fresh-prefix `libvkd3d-*` + 64-bit DXVK `dxgi.dll` handling, `SDL_JOYSTICK_DISABLE_UDEV=1` for mid-game controller hotplug inside `unshare -rn`, `LARP_NO_NETNS=1`, and concise failure diagnostics), and AMD RADV `vkd3d-proton` / `dxil-spirv` patches in `patches/`.
 6. **`feat/controller-hotplug`** — Startup diagnostic in `crates/larp-hle/src/modules/gameinput/sdl/hotplug.rs` that detects when Wine is running inside an isolated network namespace without `SDL_JOYSTICK_DISABLE_UDEV` and warns that hotplugged/woken controllers will not be seen.
+7. **`feat/dualsense-speaker`** — DualSense internal-speaker playback in `crates/larp-loader/src/{haptics,pad_audio,sony_pad}.rs`, ported from [VIctory-xmem#589](https://github.com/lobomfz/VIctory-xmem/pull/589). Recreates the PS5 build's mono `Pad` mix group with byte-checked patches to the title's mixer, so the controller-speaker sounds (effect route 6: phone, GPS, cop radio, some mini-game audio) play on channels 1 and 2 of the 4-ch USB endpoint beside the haptics, and unmutes the pad's speaker over HID. USB only. Configurable via `LARP_SPEAKER`, `LARP_SPEAKER_GAIN_DB`, and `LARP_SPEAKER_SCANNER`.
 
 ---
 
@@ -68,6 +69,9 @@ For AMD GPUs on Mesa RADV, apply the two patches in `patches/` to `vkd3d-proton`
 | `SONY_PAD` (`LARP_SONY_PAD`) | `1` | Set `0` to disable direct-HID DualSense/DS4 stack |
 | `DUALSENSE_RUMBLE` (`LARP_DUALSENSE_RUMBLE`) | `1` | Set `0` to disable HID motor rumble (pure 4-ch USB haptics) |
 | `HAPTICS_GAIN_DB` (`LARP_HAPTICS_GAIN_DB`) | `8.0` | DualSense 4-ch USB audio haptics gain in dB |
+| `SPEAKER` (`LARP_SPEAKER`) | `1` | Controller-speaker sounds (phone, GPS, cop radio, some mini-games) play on the DualSense speaker over USB instead of the TV; set `0` to keep them on the TV |
+| `SPEAKER_GAIN_DB` (`LARP_SPEAKER_GAIN_DB`) | `10.0` | DualSense speaker gain in dB on top of the title's mix |
+| `SPEAKER_SCANNER` (`LARP_SPEAKER_SCANNER`) | `0` | Set `1` to also play the cop scanner on the DualSense speaker (the TV keeps it) |
 | `DUALSENSE_ICONS_PATH` (`LARP_DUALSENSE_ICONS_PATH`) | `data/dualsense-icons` | Folder containing `platform.ttpf` and `platform_ps5.input_icons.gfx` |
 | `PHONE_PHOTO_BACK` (`LARP_PHONE_PHOTO_BACK`) | `1` | Set `0` to disable 960x536 phone-camera GPU->CPU readback |
 | `DSP_PASS` (`LARP_DSP_PASS`) | `4` | Phone-call DSP fix (`4` = short-IR phone streams, `0` = disabled) |

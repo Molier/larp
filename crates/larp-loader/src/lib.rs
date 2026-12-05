@@ -26,6 +26,7 @@ mod crash;
 mod detour;
 pub mod haptics;
 mod hooks;
+mod pad_audio;
 pub mod pad_effects;
 pub mod prepare;
 mod after;
