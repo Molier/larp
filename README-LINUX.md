@@ -58,6 +58,10 @@ GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
 
 Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `data/`, `logs/` and `prefix/` each get a `.gitignore` holding only `*`, and a game directory placed inside the checkout is added to the clone's own `.git/info/exclude`. `larp.exe` refuses to write game-derived data into any other existing directory of the checkout; point `LARP_CACHE_DIR` or `LARP_DATA_DIR` outside it, at a directory that does not exist yet (it is created with that `.gitignore`), or at one that already holds it.
 
+### Started from Steam (non-Steam shortcut, Game Mode)
+
+Steam exports its own `WINEDLLOVERRIDES` (for example `dxgi=n`) into a non-Steam shortcut's environment. An inherited `d3d12=b` or `dxgi=b` would put Wine's builtin D3D12 back in charge: no host device (`0x80004002`) and a nearly black picture. `launch-linux.sh` therefore drops inherited entries for `d3d12`, `d3d12core`, `dxgi`, `d3d11`, `d3dcompiler_47`, `mmdevapi` and `winemenubuilder.exe`, and keeps the rest.
+
 ### Native `d3dcompiler_47.dll` (host ray tracing)
 
 `larp.exe` compiles the five compute passes that set up host ray tracing through `d3dcompiler_47.dll`. Wine's builtin copy is backed by `libvkd3d-shader-1.dll`, whose HLSL frontend is reported to fail on two of them (`Load4` and `InterlockedAdd` on `RWByteAddressBuffer`, error `E5005`); if any pass fails, host ray tracing is turned off and lighting is degraded.

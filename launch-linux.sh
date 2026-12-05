@@ -409,7 +409,22 @@ export WINESERVER="$WINESERVER_BIN"
 export WINEDEBUG="${WINEDEBUG:-fixme-all}"
 export WINEFSYNC="${WINEFSYNC:-1}"
 export GLIBC_TUNABLES="glibc.pthread.rseq=0"
-export WINEDLLOVERRIDES="d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3dcompiler_47=n,b;mmdevapi=b;winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+# Our overrides always win: Steam (non-Steam shortcut, Game Mode) exports its own WINEDLLOVERRIDES
+# (e.g. dxgi=n); an inherited d3d12=b or dxgi=b would leave Wine's builtin D3D12 without a host device.
+# Inherited entries for the DLLs we own are dropped; the rest are kept.
+larp_dll_overrides() {
+  local own='d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3d11=n,b;d3dcompiler_47=n,b;mmdevapi=b;winemenubuilder.exe=d'
+  local kept="" entry name IFS=';'
+  for entry in ${1:-}; do
+    name=${entry%%=*}
+    case "$name" in
+      d3d12|d3d12core|dxgi|d3d11|d3dcompiler_47|mmdevapi|winemenubuilder.exe|'') ;;
+      *) kept="${kept:+$kept;}$entry" ;;
+    esac
+  done
+  printf '%s\n' "${kept:+$kept;}$own"
+}
+export WINEDLLOVERRIDES="$(larp_dll_overrides "${WINEDLLOVERRIDES:-}")"
 export DISABLE_LSFGVK=1
 
 DLLPATHS=()
