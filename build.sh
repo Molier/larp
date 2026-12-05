@@ -13,7 +13,8 @@ clang-cl, lld-link, llvm-lib, and a Windows/MSVC SDK sysroot.
 
 Environment variables:
   MSVC_SDK=/path/to/msvc               Path to MSVC + Windows SDK sysroot
-  MSVC_SDK_FETCH=0                     Disable automatic SDK download (default: 1)
+  XWIN_ACCEPT_LICENSE=1                Accept the Microsoft licence and download the SDK when none is found
+  MSVC_SDK_FETCH=0                     Never download the SDK (default: 1)
   XWIN=/path/to/xwin                   Use an existing xwin binary
   XWIN_VERSION=0.10.0                  xwin release to download
   XWIN_CACHE_DIR=/path/to/cache        xwin download/cache directory
@@ -27,7 +28,11 @@ EOF
 
 PROFILE="${PROFILE:-release}"
 XWIN_VERSION="${XWIN_VERSION:-0.10.0}"
+XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$HERE/cache/xwin}"
 DXC_DIR="${DXC_DIR:-$HERE/deps/dxc}"
+DXC_ASSET="${DXC_ASSET:-linux_dxc_2026_11_25.x86_x64.tar.gz}"
+DXC_SHA256="${DXC_SHA256:-71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005}"
+DXC_URL="${DXC_URL:-https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/$DXC_ASSET}"
 DEPLOY_DIR=""
 
 while [ $# -gt 0 ]; do
@@ -80,6 +85,15 @@ find_sdk() {
   return 1
 }
 
+# Unfinished downloads and installs, removed however the script ends.
+CLEANUP=()
+cleanup() {
+  [ "${#CLEANUP[@]}" -eq 0 ] || rm -rf -- "${CLEANUP[@]}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print $1}'
@@ -93,86 +107,157 @@ sha256_of() {
 download() {
   local url="$1" out="$2" part="$2.part.$$"
   mkdir -p "$(dirname "$out")"
+  CLEANUP+=("$part")
   rm -f "$part"
   if command -v curl >/dev/null 2>&1; then
     curl -fL --retry 3 --connect-timeout 20 -o "$part" "$url" || { rm -f "$part"; return 1; }
   elif command -v wget >/dev/null 2>&1; then
     wget -O "$part" "$url" || { rm -f "$part"; return 1; }
   else
-    echo "error: curl or wget is required to fetch the MSVC/Windows SDK" >&2
+    echo "error: curl or wget is required to download $url" >&2
     return 1
   fi
   mv "$part" "$out"
+}
+
+# Leaves a copy of URL $1 with SHA-256 $3 at $2, downloading it unless one is
+# already there.
+fetch_archive() {
+  local url="$1" archive="$2" want="$3" actual
+  if [ ! -f "$archive" ] || [ "$(sha256_of "$archive" 2>/dev/null || true)" != "$want" ]; then
+    echo "Downloading $url ..." >&2
+    download "$url" "$archive" || {
+      echo "error: failed to download $url" >&2
+      return 1
+    }
+  fi
+  actual="$(sha256_of "$archive" 2>/dev/null || true)"
+  if [ "$actual" != "$want" ]; then
+    rm -f "$archive"
+    echo "error: checksum mismatch for $url (expected $want, got ${actual:-none})" >&2
+    return 1
+  fi
+}
+
+# What an install by this script leaves in its directory: the SHA-256 of the
+# archive it came from.
+STAMP=".fetched-by-build.sh"
+
+# Whether directory $1 is a finished install of the archive with SHA-256 $2.
+installed() {
+  [ "$(cat "$1/$STAMP" 2>/dev/null || true)" = "$2" ]
+}
+
+# Whether $1 may become an install: it must be absent, empty, or an earlier
+# install of ours. Nothing else is ever replaced.
+can_install() {
+  if [ -e "$1" ] && [ ! -f "$1/$STAMP" ] && { [ ! -d "$1" ] || [ -n "$(ls -A "$1")" ]; }; then
+    echo "error: $1 exists and was not put there by build.sh; remove it or use another directory" >&2
+    return 1
+  fi
+}
+
+# Unpacks archive $1 (SHA-256 $2) as directory $3, dropping $4 leading path
+# components, and fails unless the files named after that are in it. The
+# directory appears finished or not at all.
+install_archive() {
+  local archive="$1" sha="$2" dir="$3" strip="$4" tmp="$3.partial.$$" f
+  shift 4
+  can_install "$dir" || return 1
+  mkdir -p "$(dirname "$dir")"
+  CLEANUP+=("$tmp")
+  rm -rf "$tmp"
+  mkdir "$tmp" || return 1
+  if ! tar -xzf "$archive" -C "$tmp" --strip-components="$strip"; then
+    echo "error: failed to unpack $archive" >&2
+    return 1
+  fi
+  for f in "$@"; do
+    if [ ! -f "$tmp/$f" ]; then
+      echo "error: $archive does not contain $f" >&2
+      return 1
+    fi
+  done
+  printf '%s\n' "$sha" > "$tmp/$STAMP" || return 1
+  rm -rf "$dir"
+  mv "$tmp" "$dir"
 }
 
 fetch_sdk() {
   if [ "${MSVC_SDK_FETCH:-1}" = "0" ]; then
     return 1
   fi
-  if ! command -v tar >/dev/null 2>&1; then
-    echo "error: tar is required to unpack xwin" >&2
+  if [ "${XWIN_ACCEPT_LICENSE:-}" != "1" ]; then
+    cat >&2 <<'EOF'
+build.sh can download the MSVC + Windows SDK with xwin. That requires accepting
+the Microsoft Software License Terms:
+  https://go.microsoft.com/fwlink/?LinkId=2086102
+To accept them and download, run again with XWIN_ACCEPT_LICENSE=1.
+EOF
     return 1
   fi
 
-  local arch xwin_arch want url archive actual xwin_bin out tmp
-  arch="$(uname -m)"
-  case "$arch" in
-    x86_64|amd64)
-      xwin_arch="x86_64-unknown-linux-musl"
-      want="${XWIN_SHA256:-d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88}"
-      ;;
-    aarch64|arm64)
-      xwin_arch="aarch64-unknown-linux-musl"
-      want="${XWIN_SHA256:-6d56d28537a86f37aa3d041318898f25ee3100c6b6ec332ad873c28faf37be23}"
-      ;;
-    *)
-      echo "error: no xwin build for '$arch'; set MSVC_SDK=/path/to/msvc" >&2
-      return 1
-      ;;
-  esac
-
-  XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$HERE/cache/xwin}"
-  mkdir -p "$XWIN_CACHE_DIR/bin" "$XWIN_CACHE_DIR/downloads"
-
-  xwin_bin="${XWIN:-$XWIN_CACHE_DIR/bin/xwin}"
-  if [ ! -x "$xwin_bin" ]; then
-    archive="$XWIN_CACHE_DIR/downloads/xwin-$XWIN_VERSION-$xwin_arch.tar.gz"
-    url="https://github.com/Jake-Shadle/xwin/releases/download/$XWIN_VERSION/xwin-$XWIN_VERSION-$xwin_arch.tar.gz"
-    if [ ! -f "$archive" ] || [ "$(sha256_of "$archive" 2>/dev/null || true)" != "$want" ]; then
-      echo "Downloading xwin $XWIN_VERSION ($xwin_arch)..." >&2
-      download "$url" "$archive" || {
-        echo "error: failed to download $url" >&2
-        return 1
-      }
-    fi
-    actual="$(sha256_of "$archive" 2>/dev/null || true)"
-    if [ "$actual" != "$want" ]; then
-      rm -f "$archive"
-      echo "error: xwin archive checksum mismatch (expected $want, got ${actual:-none})" >&2
-      return 1
-    fi
-    echo "Extracting xwin..." >&2
-    rm -rf "$XWIN_CACHE_DIR/bin"
-    mkdir -p "$XWIN_CACHE_DIR/bin"
-    tar -xzf "$archive" -C "$XWIN_CACHE_DIR/bin" --strip-components=1 || return 1
-    xwin_bin="$XWIN_CACHE_DIR/bin/xwin"
+  local out="$HERE/deps/msvc" tmp="$HERE/deps/msvc.partial.$$"
+  if [ -e "$out" ] && ! rmdir "$out" 2>/dev/null; then
+    echo "error: $out exists but is not an MSVC/Windows SDK sysroot; remove it or set MSVC_SDK" >&2
+    return 1
   fi
 
-  out="$HERE/deps/msvc"
-  tmp="$HERE/deps/.msvc.partial.$$"
+  local xwin_bin="${XWIN:-}"
+  if [ -n "$xwin_bin" ]; then
+    if [ ! -x "$xwin_bin" ]; then
+      echo "error: XWIN='$xwin_bin' is not an executable" >&2
+      return 1
+    fi
+  else
+    if ! command -v tar >/dev/null 2>&1; then
+      echo "error: tar is required to unpack xwin" >&2
+      return 1
+    fi
+    local xwin_arch want xwin_dir archive
+    case "$(uname -m)" in
+      x86_64|amd64)
+        xwin_arch="x86_64-unknown-linux-musl"
+        want="${XWIN_SHA256:-d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88}"
+        ;;
+      aarch64|arm64)
+        xwin_arch="aarch64-unknown-linux-musl"
+        want="${XWIN_SHA256:-6d56d28537a86f37aa3d041318898f25ee3100c6b6ec332ad873c28faf37be23}"
+        ;;
+      *)
+        echo "error: no xwin build for '$(uname -m)'; set MSVC_SDK=/path/to/msvc" >&2
+        return 1
+        ;;
+    esac
+    xwin_dir="$XWIN_CACHE_DIR/xwin-$XWIN_VERSION-$xwin_arch"
+    if ! installed "$xwin_dir" "$want" || [ ! -x "$xwin_dir/xwin" ]; then
+      archive="$XWIN_CACHE_DIR/downloads/xwin-$XWIN_VERSION-$xwin_arch.tar.gz"
+      fetch_archive \
+        "https://github.com/Jake-Shadle/xwin/releases/download/$XWIN_VERSION/xwin-$XWIN_VERSION-$xwin_arch.tar.gz" \
+        "$archive" "$want" || return 1
+      echo "Extracting xwin..." >&2
+      install_archive "$archive" "$want" "$xwin_dir" 1 xwin || return 1
+    fi
+    xwin_bin="$xwin_dir/xwin"
+  fi
+
   mkdir -p "$HERE/deps"
+  CLEANUP+=("$tmp")
   rm -rf "$tmp"
   echo "Fetching MSVC + Windows SDK into $out (first run downloads several hundred MB)..." >&2
   if ! "$xwin_bin" --accept-license \
       --cache-dir "$XWIN_CACHE_DIR/downloads" \
       splat --use-winsysroot-style --preserve-ms-arch-notation \
       --output "$tmp"; then
-    rm -rf "$tmp"
     echo "error: xwin failed to prepare the MSVC/Windows SDK" >&2
     return 1
   fi
-  rm -rf "$out"
   mv "$tmp" "$out"
+}
+
+# Whether an earlier run left the pinned DXC in $DXC_DIR.
+dxc_ready() {
+  installed "$DXC_DIR" "$DXC_SHA256" && [ -x "$DXC_DIR/bin/dxc" ] && [ -f "$DXC_DIR/lib/libdxcompiler.so" ]
 }
 
 fetch_dxc() {
@@ -183,58 +268,25 @@ fetch_dxc() {
     echo "error: tar is required to unpack DXC" >&2
     return 1
   fi
-
-  local arch url sha asset archive actual dxc_bin
-  arch="$(uname -m)"
-  case "$arch" in
+  case "$(uname -m)" in
     x86_64|amd64) ;;
     *)
-      echo "error: no prebuilt Linux DXC for '$arch'; set DXC=/path/to/dxc" >&2
+      echo "error: no prebuilt Linux DXC for '$(uname -m)'; set DXC=/path/to/dxc" >&2
       return 1
       ;;
   esac
 
-  dxc_bin="$DXC_DIR/bin/dxc"
-  if [ -x "$dxc_bin" ] && [ -f "$DXC_DIR/lib/libdxcompiler.so" ]; then
-    printf '%s\n' "$dxc_bin"
-    return 0
-  fi
-
-  asset="${DXC_ASSET:-linux_dxc_2026_11_25.x86_x64.tar.gz}"
-  sha="${DXC_SHA256:-71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005}"
-  url="${DXC_URL:-https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/$asset}"
-  archive="$HERE/cache/dxc/$asset"
-
-  if [ ! -f "$archive" ] || [ "$(sha256_of "$archive" 2>/dev/null || true)" != "$sha" ]; then
-    echo "Downloading DXC 1.10.2611..." >&2
-    download "$url" "$archive" || {
-      echo "error: failed to download $url" >&2
-      return 1
-    }
-  fi
-  actual="$(sha256_of "$archive" 2>/dev/null || true)"
-  if [ "$actual" != "$sha" ]; then
-    rm -f "$archive"
-    echo "error: DXC archive checksum mismatch (expected $sha, got ${actual:-none})" >&2
-    return 1
-  fi
-
+  local archive="$HERE/cache/dxc/$DXC_ASSET"
+  can_install "$DXC_DIR" || return 1
+  fetch_archive "$DXC_URL" "$archive" "$DXC_SHA256" || return 1
   echo "Extracting DXC into $DXC_DIR..." >&2
-  rm -rf "$DXC_DIR"
-  mkdir -p "$DXC_DIR"
-  if ! tar -xzf "$archive" -C "$DXC_DIR"; then
-    rm -rf "$DXC_DIR"
-    echo "error: failed to unpack DXC" >&2
-    return 1
-  fi
-  if [ ! -x "$dxc_bin" ] || [ ! -f "$DXC_DIR/lib/libdxcompiler.so" ]; then
-    rm -rf "$DXC_DIR"
-    echo "error: downloaded DXC is incomplete (missing bin/dxc or lib/libdxcompiler.so)" >&2
-    return 1
-  fi
-  printf '%s\n' "$dxc_bin"
+  install_archive "$archive" "$DXC_SHA256" "$DXC_DIR" 0 bin/dxc lib/libdxcompiler.so
 }
 
+if [ -n "${MSVC_SDK:-}" ] && [ ! -d "$MSVC_SDK" ]; then
+  echo "error: MSVC_SDK='$MSVC_SDK' is not a directory" >&2
+  exit 1
+fi
 SDK="$(find_sdk || true)"
 if [ -z "$SDK" ]; then
   if fetch_sdk; then
@@ -242,13 +294,20 @@ if [ -z "$SDK" ]; then
   fi
 fi
 if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
-  echo "error: could not find MSVC/Windows SDK sysroot. Set MSVC_SDK=/path/to/msvc, or allow automatic fetch with MSVC_SDK_FETCH=1." >&2
+  echo "error: could not find MSVC/Windows SDK sysroot. Set MSVC_SDK=/path/to/msvc, or XWIN_ACCEPT_LICENSE=1 to download one." >&2
   exit 1
 fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/target}"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 SHADER_OUT="$HERE/target/shader-replace"
+
+# A DXC that an earlier run downloaded serves like an installed one, unless
+# precompiled shaders were asked for.
+if [ -z "${DXC:-}" ] && [ -z "${SHADER_REPLACE_DIR:-}" ] && ! command -v dxc >/dev/null 2>&1 && dxc_ready; then
+  DXC="$DXC_DIR/bin/dxc"
+  export DXC
+fi
 
 # Use an existing dxc when available; otherwise seed precompiled replacement
 # shaders, and only download DXC when neither is available.
@@ -295,8 +354,8 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
     fi
   elif [ -d "$SHADER_OUT" ] && ls "$SHADER_OUT"/*.dxil >/dev/null 2>&1; then
     : # Existing compiled shaders are already present.
-  elif FETCHED_DXC="$(fetch_dxc)"; then
-    DXC="$FETCHED_DXC"
+  elif fetch_dxc; then
+    DXC="$DXC_DIR/bin/dxc"
     export DXC
     echo "Using DXC: $DXC" >&2
   else

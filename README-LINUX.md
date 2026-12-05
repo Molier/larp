@@ -16,13 +16,14 @@ This fork integrates the Linux / AMD RADV / PlayStation controller / phone-call 
 Requirements:
 - Rust toolchain matching `rust-toolchain.toml` with target `x86_64-pc-windows-msvc`
 - `clang-cl`, `lld-link`, `llvm-lib`
-- An MSVC + Windows SDK sysroot. If one is not found, `build.sh` downloads it with
-  [`xwin`](https://github.com/Jake-Shadle/xwin) into `./deps/msvc` on the first build.
-  Point `MSVC_SDK=/path/to/msvc` at an existing sysroot instead, or set
-  `MSVC_SDK_FETCH=0` to disable the automatic download.
+- An MSVC + Windows SDK sysroot: point `MSVC_SDK=/path/to/msvc` at one, or place it in
+  `./deps/msvc`. If none is found, `build.sh` can download it with
+  [`xwin`](https://github.com/Jake-Shadle/xwin) into `./deps/msvc`. That needs you to
+  accept the [Microsoft Software License Terms](https://go.microsoft.com/fwlink/?LinkId=2086102),
+  so it only happens when you run `XWIN_ACCEPT_LICENSE=1 ./build.sh`.
 - `dxc` (DirectX Shader Compiler) or precompiled `shader-replace/` assets. If no
   `dxc` is found and no precompiled assets exist, `build.sh` downloads DXC 1.10.2611
-  into `./deps/dxc` on the first build. Set `DXC=/path/to/dxc`,
+  into `./deps/dxc` on the first build and uses it from then on. Set `DXC=/path/to/dxc`,
   `SHADER_REPLACE_DIR=/path/to/shader-replace`, or `DXC_FETCH=0` to override.
 
 Build release binary:
