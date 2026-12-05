@@ -13292,9 +13292,6 @@ const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C50;
 /// buffers keep the title's size and stretch to the window, as they do to
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
-/// Private message posted from the render thread to switch `hwnd` to
-/// borderless fullscreen safely on its own Win32 message-loop thread.
-const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_APP_BORDERLESS {

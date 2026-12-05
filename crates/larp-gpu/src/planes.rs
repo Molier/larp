@@ -370,17 +370,12 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
+        // Under HDR output the planes are drawn by `crate::hdr` instead (see
+        // the module doc); this copy pass only ever runs for SDR output, so
+        // it never applies a PQ/HDR10 encode here.
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let flags: u32 = 0;
+        let constants = [exposure_mul.to_bits(), 0.0f32.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let vp = aspect_viewport(size).unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
