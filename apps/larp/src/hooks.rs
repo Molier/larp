@@ -1745,21 +1745,111 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     }
 }
 
-/// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.
+/// \`frame_settings_mgr_apply\` and \`frame_settings_mgr_update\` as they were.
 static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "diagnostics")]
 static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
-/// `frame_settings_mgr_needs_update` as it was.
+/// \`frame_settings_mgr_needs_update\` as they were.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
-/// layer's settings go into the block (`larp_hle::settings`), then the
-/// function applies it. Every reader of the settings reads them from the
-/// block this makes current.
+/// The retail executable whose UI render-target pool is sized for 4K only.
+const RETAIL_RESOLUTION_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+/// Base of that exact image, set only after its settings detour is installed.
+static RETAIL_RESOLUTION_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// The retail build's two branches use different stock pool sizes. For a
+/// non-4K output both branches need room for the two authored 4K UI
+/// surfaces and the two output-sized surfaces.
+fn retail_ui_pool_size(width: u32, height: u32) -> Option<u32> {
+    match (width, height) {
+        (1920, 1080) => Some(0x0520_0000),
+        (2560, 1440) => Some(0x05E0_0000),
+        (1664, 936) => Some(0x04E0_0000),
+        (1280, 720) => Some(0x0480_0000),
+        _ => None,
+    }
+}
+
+/// Replaces one \`mov reg, imm32\` pool-size instruction. The current bytes
+/// must still be this build's opcode and one of the known stock/patched
+/// values, so repeated resolution changes can safely move in either
+/// direction without accepting an unrelated code modification.
+fn patch_retail_ui_pool_instruction(base: usize, rva: usize, opcode: u8, stock: u32, value: u32) -> Result<(), String> {
+    // SAFETY: this RVA belongs to the exact, hash-checked image and is
+    // mapped at \`base\`; the instruction is read before being patched.
+    let current = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 5) };
+    if current[0] != opcode {
+        return Err(format!("unexpected opcode {:02X}", current[0]));
+    }
+    let old = u32::from_le_bytes(current[1..5].try_into().expect("four-byte immediate"));
+    let known = [stock, 0x0520_0000, 0x05E0_0000, 0x04E0_0000, 0x0480_0000];
+    if !known.contains(&old) {
+        return Err(format!("unexpected pool size {old:#x}"));
+    }
+    let mut expected = [0u8; 5];
+    expected.copy_from_slice(current);
+    let mut replacement = [opcode, 0, 0, 0, 0];
+    replacement[1..].copy_from_slice(&value.to_le_bytes());
+    // SAFETY: compare-and-patch of the five bytes just validated above.
+    unsafe { larp_loader::patch(base + rva, &expected, &replacement) }.map_err(|e| e.to_string())
+}
+
+/// Applies the retail resolution workaround to the live settings block.
+/// The title's UI remains laid out at 3840x2160 while its output-sized
+/// targets follow the selected output resolution.
+fn retail_resolution_settings(settings: usize) {
+    let base = RETAIL_RESOLUTION_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: the settings manager passes its 0x6F8-byte block to apply.
+    let (width, height) = unsafe {
+        let block = settings as *const u8;
+        (
+            block.add(0x654).cast::<u32>().read_unaligned(),
+            block.add(0x658).cast::<u32>().read_unaligned(),
+        )
+    };
+
+    // SAFETY: these are fields in the same settings block. The legacy UI
+    // dimensions are held at the authored 4K size for every output below 4K.
+    unsafe {
+        let block = settings as *mut u8;
+        block.add(0x638).write(u8::from((width, height) != (3840, 2160)));
+        block.add(0x63C).cast::<u32>().write_unaligned(3840);
+        block.add(0x640).cast::<u32>().write_unaligned(2160);
+    }
+
+    let (series_s, series_x) = if (width, height) == (3840, 2160) {
+        // Restore each branch's own retail immediate when returning to 4K.
+        (0x0520_0000, 0x0400_0000)
+    } else if let Some(size) = retail_ui_pool_size(width, height) {
+        (size, size)
+    } else {
+        tracing::warn!("resolution workaround: unsupported output {width}x{height}; pool sizes left unchanged");
+        return;
+    };
+
+    for (name, rva, opcode, stock, value) in [
+        ("Series S", 0x247_AD45, 0xB8, 0x0520_0000, series_s),
+        ("Series X", 0x247_AD4A, 0xB9, 0x0400_0000, series_x),
+    ] {
+        if let Err(e) = patch_retail_ui_pool_instruction(base, rva, opcode, stock, value) {
+            tracing::warn!("resolution workaround: {name} UI pool immediate at title+{rva:#x} not patched: {e}");
+            return;
+        }
+    }
+    tracing::debug!("resolution workaround: UI layout 3840x2160, pool sizes {series_s:#x}/{series_x:#x} for {width}x{height}");
+}
+
+/// In place of \`frame_settings_mgr_apply(manager, settings, flag)\`: the
+/// layer's settings go into the block (\`larp_hle::settings\`), the retail
+/// UI workaround follows the selected output size, then the function applies it.
 extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
     // read whole on this thread.
     unsafe { larp_hle::settings::applying(settings as *mut u8) };
+    retail_resolution_settings(settings);
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
@@ -1870,6 +1960,9 @@ pub fn settings(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
         return;
     };
+    if blake3_hex == RETAIL_RESOLUTION_BUILD {
+        RETAIL_RESOLUTION_BASE.store(base, Ordering::Release);
+    }
     let f = &m.apply;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet.
