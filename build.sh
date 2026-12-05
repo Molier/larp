@@ -19,12 +19,15 @@ Environment variables:
   XWIN_CACHE_DIR=/path/to/cache        xwin download/cache directory
   SHADER_REPLACE_DIR=/path/to/dir      Precompiled shader-replace dir when dxc is unavailable
   DXC=/path/to/dxc                     Explicit DXC compiler path
+  DXC_FETCH=0                          Disable automatic DXC download (default: 1)
+  DXC_DIR=/path/to/dxc                 Directory for downloaded DXC (default: ./deps/dxc)
   PROFILE=release|diag                 Build profile (default: release)
 EOF
 }
 
 PROFILE="${PROFILE:-release}"
 XWIN_VERSION="${XWIN_VERSION:-0.10.0}"
+DXC_DIR="${DXC_DIR:-$HERE/deps/dxc}"
 DEPLOY_DIR=""
 
 while [ $# -gt 0 ]; do
@@ -172,6 +175,66 @@ fetch_sdk() {
   mv "$tmp" "$out"
 }
 
+fetch_dxc() {
+  if [ "${DXC_FETCH:-1}" = "0" ]; then
+    return 1
+  fi
+  if ! command -v tar >/dev/null 2>&1; then
+    echo "error: tar is required to unpack DXC" >&2
+    return 1
+  fi
+
+  local arch url sha asset archive actual dxc_bin
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|amd64) ;;
+    *)
+      echo "error: no prebuilt Linux DXC for '$arch'; set DXC=/path/to/dxc" >&2
+      return 1
+      ;;
+  esac
+
+  dxc_bin="$DXC_DIR/bin/dxc"
+  if [ -x "$dxc_bin" ] && [ -f "$DXC_DIR/lib/libdxcompiler.so" ]; then
+    printf '%s\n' "$dxc_bin"
+    return 0
+  fi
+
+  asset="${DXC_ASSET:-linux_dxc_2026_11_25.x86_x64.tar.gz}"
+  sha="${DXC_SHA256:-71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005}"
+  url="${DXC_URL:-https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/$asset}"
+  archive="$HERE/cache/dxc/$asset"
+
+  if [ ! -f "$archive" ] || [ "$(sha256_of "$archive" 2>/dev/null || true)" != "$sha" ]; then
+    echo "Downloading DXC 1.10.2611..." >&2
+    download "$url" "$archive" || {
+      echo "error: failed to download $url" >&2
+      return 1
+    }
+  fi
+  actual="$(sha256_of "$archive" 2>/dev/null || true)"
+  if [ "$actual" != "$sha" ]; then
+    rm -f "$archive"
+    echo "error: DXC archive checksum mismatch (expected $sha, got ${actual:-none})" >&2
+    return 1
+  fi
+
+  echo "Extracting DXC into $DXC_DIR..." >&2
+  rm -rf "$DXC_DIR"
+  mkdir -p "$DXC_DIR"
+  if ! tar -xzf "$archive" -C "$DXC_DIR"; then
+    rm -rf "$DXC_DIR"
+    echo "error: failed to unpack DXC" >&2
+    return 1
+  fi
+  if [ ! -x "$dxc_bin" ] || [ ! -f "$DXC_DIR/lib/libdxcompiler.so" ]; then
+    rm -rf "$DXC_DIR"
+    echo "error: downloaded DXC is incomplete (missing bin/dxc or lib/libdxcompiler.so)" >&2
+    return 1
+  fi
+  printf '%s\n' "$dxc_bin"
+}
+
 SDK="$(find_sdk || true)"
 if [ -z "$SDK" ]; then
   if fetch_sdk; then
@@ -187,7 +250,8 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/target}"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 SHADER_OUT="$HERE/target/shader-replace"
 
-# Seed precompiled replacement shaders when native dxc is not installed
+# Use an existing dxc when available; otherwise seed precompiled replacement
+# shaders, and only download DXC when neither is available.
 # (apps/larp/build.rs reads $HERE/target/shader-replace regardless of CARGO_TARGET_DIR)
 if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   SHADERS_SRC=""
@@ -229,9 +293,15 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
     if [ "$HLSL_DIRTY" -eq 1 ]; then
       echo "warning: shaders/replace has local edits and dxc is unavailable; install dxc to recompile modified shaders" >&2
     fi
-  elif [ ! -d "$SHADER_OUT" ] || ! ls "$SHADER_OUT"/*.dxil >/dev/null 2>&1; then
-    echo "error: dxc is not installed and no precompiled shader-replace directory was found." >&2
-    echo "Set DXC=/path/to/dxc or SHADER_REPLACE_DIR=/path/to/shader-replace." >&2
+  elif [ -d "$SHADER_OUT" ] && ls "$SHADER_OUT"/*.dxil >/dev/null 2>&1; then
+    : # Existing compiled shaders are already present.
+  elif FETCHED_DXC="$(fetch_dxc)"; then
+    DXC="$FETCHED_DXC"
+    export DXC
+    echo "Using DXC: $DXC" >&2
+  else
+    echo "error: dxc is not installed, could not be downloaded, and no precompiled shader-replace directory was found." >&2
+    echo "Set DXC=/path/to/dxc, SHADER_REPLACE_DIR=/path/to/shader-replace, or allow automatic fetch with DXC_FETCH=1." >&2
     exit 1
   fi
 fi

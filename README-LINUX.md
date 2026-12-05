@@ -20,7 +20,10 @@ Requirements:
   [`xwin`](https://github.com/Jake-Shadle/xwin) into `./deps/msvc` on the first build.
   Point `MSVC_SDK=/path/to/msvc` at an existing sysroot instead, or set
   `MSVC_SDK_FETCH=0` to disable the automatic download.
-- Either native `dxc` or precompiled `shader-replace/` assets (`SHADER_REPLACE_DIR=/path/to/shader-replace` or `../bin/shader-replace`)
+- `dxc` (DirectX Shader Compiler) or precompiled `shader-replace/` assets. If no
+  `dxc` is found and no precompiled assets exist, `build.sh` downloads DXC 1.10.2611
+  into `./deps/dxc` on the first build. Set `DXC=/path/to/dxc`,
+  `SHADER_REPLACE_DIR=/path/to/shader-replace`, or `DXC_FETCH=0` to override.
 
 Build release binary:
 
