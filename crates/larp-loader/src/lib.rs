@@ -30,6 +30,7 @@ mod pad_audio;
 pub mod pad_effects;
 pub mod prepare;
 mod after;
+pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
