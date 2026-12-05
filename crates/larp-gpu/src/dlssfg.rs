@@ -994,15 +994,18 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if hdr {
+                let by_hdr = hdr && {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     let space_of = |i: usize| spaces.get(i).copied().unwrap_or(0);
                     let planes: Vec<crate::hdr::Plane> =
                         std::iter::once((source, DXGI_FORMAT(pictures.made_for.2), space_of(0)))
                             .chain(pictures.over.iter().enumerate().map(|(i, (plane, viewed))| (plane, *viewed, space_of(i + 1))))
                             .collect();
-                    crate::hdr::record(host, list, &back, size, format, &planes);
-                } else if !whole || !pictures.over.is_empty() {
+                    crate::hdr::record(host, list, &back, size, format, &planes)
+                };
+                // Without HDR output, and where its pass drew nothing (it
+                // could not be made): the planes as they are.
+                if !by_hdr && (!whole || !pictures.over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
@@ -1651,6 +1654,14 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+/// Runs `f` while none of our presents runs: for what the caller does to
+/// the swap chain that a present on another thread must not meet (its HDR
+/// metadata, `crate::hdr`).
+pub(crate) fn held_still<R>(f: impl FnOnce() -> R) -> R {
+    let _presenting = held(&PRESENTING);
+    f()
 }
 
 /// The thread that shows the pictures that wait, each at its time.

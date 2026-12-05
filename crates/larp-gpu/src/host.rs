@@ -12379,9 +12379,10 @@ impl Host {
                 }
             }
         }
-        // The swap chain's HDR10 metadata after a change of the look.
-        if hdr {
-            crate::hdr::refresh(&p.swap_chain);
+        // The swap chain's HDR10 metadata after a change of the look: not
+        // while frame generation's thread presents on the swap chain.
+        if hdr && crate::hdr::look_changed() {
+            crate::dlssfg::held_still(|| crate::hdr::refresh(&p.swap_chain));
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
@@ -12457,14 +12458,18 @@ impl Host {
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if hdr {
+                let by_hdr = hdr && {
                     let planes: Vec<crate::hdr::Plane> = std::iter::once((texture, picture_format, space_of(0)))
                         .chain(over.iter().map(|plane| (&plane.0.texture, plane.1, plane.4)))
                         .collect();
-                    crate::hdr::record(self, list, &back, [width, height], format, &planes);
-                } else {
+                    crate::hdr::record(self, list, &back, [width, height], format, &planes)
+                };
+                // Without HDR output, and where its pass drew nothing (it
+                // could not be made): the planes as they are, so that a
+                // picture is shown.
+                if !by_hdr {
                     if !whole {
-                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                        crate::planes::record(self, list, &back, [width, height], format, texture, picture_format, false);
                     }
                     for plane in &over {
                         crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);

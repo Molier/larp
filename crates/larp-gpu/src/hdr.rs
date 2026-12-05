@@ -300,20 +300,31 @@ static HDR10: AtomicBool = AtomicBool::new(false);
 /// The changes of the look the swap chain's metadata was set for.
 static METADATA_FOR: AtomicU64 = AtomicU64::new(0);
 
-/// Sets the swap chain up again where the look changed since it was
-/// ([`prepare`]): at each present under HDR output.
+/// Sets the swap chain's HDR10 metadata again where the look changed since
+/// it was set: at each present under HDR output. The colour space is not
+/// asked for again here ([`prepare`]: at the swap chain's making and after
+/// each resize). The caller keeps the swap chain's other presents away
+/// (`crate::dlssfg::held_still`).
 pub(crate) fn refresh(swap_chain: &IDXGISwapChain3) {
-    if METADATA_FOR.load(Ordering::Relaxed) != CHANGES.load(Ordering::Relaxed) {
-        prepare(swap_chain);
+    if look_changed() {
+        if HDR10.load(Ordering::Relaxed) {
+            metadata(swap_chain);
+        } else {
+            METADATA_FOR.store(CHANGES.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 }
 
+/// Whether the look changed since the swap chain's metadata was set.
+pub(crate) fn look_changed() -> bool {
+    METADATA_FOR.load(Ordering::Relaxed) != CHANGES.load(Ordering::Relaxed)
+}
+
 /// Sets the swap chain's colour space and metadata for HDR10, at its making
-/// and after each resize. False if it cannot present HDR10: then the pass
-/// writes SDR (said once).
+/// and after each resize. False if it cannot present HDR10: then it is set
+/// to SDR's colour space, whatever it had before, and the pass writes SDR
+/// (said once).
 pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
-    METADATA_FOR.store(CHANGES.load(Ordering::Relaxed), Ordering::Relaxed);
-    let c = look();
     let space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     // SAFETY: our swap chain.
     let set = unsafe {
@@ -326,16 +337,49 @@ pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
     };
     let was = HDR10.swap(set, Ordering::Relaxed);
     if !set {
+        // What the pass writes from here on is SDR: a swap chain that
+        // presented HDR10 until now must not take it for PQ.
+        // SAFETY: our swap chain.
+        let sdr = unsafe { swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) };
+        if was && sdr.is_err() {
+            // It takes neither: it keeps the colour space it had, and the
+            // pass goes on writing PQ for it.
+            HDR10.store(true, Ordering::Relaxed);
+            tracing::warn!("HDR: the swap chain takes neither HDR10 nor SDR's colour space again; HDR10 is still written");
+            metadata(swap_chain);
+            return true;
+        }
+        if was {
+            // SAFETY: our swap chain.
+            let _ = swap_chain
+                .cast::<IDXGISwapChain4>()
+                .and_then(|s| unsafe { s.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, None) });
+        }
+        METADATA_FOR.store(CHANGES.load(Ordering::Relaxed), Ordering::Relaxed);
         static ONCE: AtomicBool = AtomicBool::new(false);
-        if !ONCE.swap(true, Ordering::Relaxed) {
+        if was || !ONCE.swap(true, Ordering::Relaxed) {
             tracing::warn!(
-                "HDR: the swap chain cannot present HDR10 (is the compositor's HDR on, and Wine's Wayland driver in use?); the title's HDR picture is tonemapped to SDR"
+                sdr_colour_space = sdr.is_ok(),
+                "HDR: the swap chain cannot present HDR10 (is the compositor's HDR on, and Wine's Wayland driver in use?); the title's HDR picture is rolled off to SDR"
             );
         }
         return false;
     }
+    let meta = metadata(swap_chain);
+    if !was {
+        tracing::info!(metadata = meta, peak = look().peak, "HDR: the swap chain presents HDR10 (ST 2084, BT.2020)");
+    }
+    true
+}
+
+/// Sets the swap chain's HDR10 metadata for the look as it is now; whether
+/// it took it.
+fn metadata(swap_chain: &IDXGISwapChain3) -> bool {
+    METADATA_FOR.store(CHANGES.load(Ordering::Relaxed), Ordering::Relaxed);
+    let c = look();
     // BT.2020 primaries and D65 in 0.00002 units; luminances in nits, the
-    // least in 0.0001 nits.
+    // least in 0.0001 nits. The brightest the pass writes is the peak, or
+    // the interface's white where that is set above it.
     let metadata = DXGI_HDR_METADATA_HDR10 {
         RedPrimary: [35400, 14600],
         GreenPrimary: [8500, 39850],
@@ -343,7 +387,7 @@ pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
         WhitePoint: [15635, 16450],
         MaxMasteringLuminance: c.peak as u32,
         MinMasteringLuminance: 0,
-        MaxContentLightLevel: c.peak as u16,
+        MaxContentLightLevel: c.peak.max(c.ui_white) as u16,
         MaxFrameAverageLightLevel: c.paper_white.min(c.peak) as u16,
     };
     // SAFETY: plain bytes of a plain structure for the call.
@@ -357,12 +401,8 @@ pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
     let meta = swap_chain
         .cast::<IDXGISwapChain4>()
         .and_then(|s| unsafe { s.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) });
-    if !was {
-        tracing::info!(metadata = meta.is_ok(), peak = c.peak, "HDR: the swap chain presents HDR10 (ST 2084, BT.2020)");
-    } else {
-        tracing::debug!(metadata = meta.is_ok(), peak = c.peak, "HDR: the swap chain's metadata set again");
-    }
-    true
+    tracing::debug!(metadata = meta.is_ok(), peak = c.peak, "HDR: the swap chain's metadata set");
+    meta.is_ok()
 }
 
 /// A plane the pass draws: a texture readable by pixel shaders, the format
@@ -486,7 +526,10 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     PASS.get_or_init(|| match Pass::new(device) {
         Ok(pass) => Some(pass),
         Err(e) => {
-            tracing::warn!(error = %e, "HDR: no pass to present with; nothing is shown");
+            tracing::error!(
+                error = %e,
+                "HDR: no pass to present with; the title's planes are shown as they are, undecoded (the picture's brightness and the interface's colours are wrong)"
+            );
             None
         }
     })
@@ -574,7 +617,11 @@ impl Pass {
         let pipeline = match self.make(device, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, "HDR: no pipeline for the pass; nothing is shown");
+                tracing::error!(
+                    error = %e,
+                    format = format.0,
+                    "HDR: no pipeline for the pass; the title's planes are shown as they are, undecoded (the picture's brightness and the interface's colours are wrong)"
+                );
                 None
             }
         };
@@ -617,7 +664,10 @@ impl Pass {
 /// (the picture first, the others over it in order, two at most) over all
 /// of `back`, a render target of `size` and `format`. Sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor and
-/// topology and puts none of them back. False if nothing was drawn.
+/// topology and puts none of them back. False if nothing was drawn (the
+/// pass or its pipeline could not be made, which is said): the caller then
+/// draws the planes as it does without HDR output, undecoded, so that a
+/// picture is shown at all.
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
