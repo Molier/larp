@@ -434,6 +434,33 @@ fn load() -> Result<String, String> {
             dispatch: std::mem::transmute::<usize, Dispatch>(dispatch),
         }
     };
+    // Task A (measurement before fixing anything): the runtime's own
+    // validation and error text, so a dispatch it refuses (as frame
+    // generation's context creation did under HDR10, `FidelityFX 6` /
+    // `FFX_API_RETURN_ERROR_PARAMETER`) says which parameter in the log,
+    // rather than us guessing from the return code alone.
+    //
+    // This used to send `ConfigureGlobalDebug1`/`CONFIGURE_GLOBALDEBUG1`
+    // (the deprecated, no-effect-id struct), which this loader's
+    // `ffxConfigure` does not dispatch: it answered
+    // `FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE` (result=2), so no runtime
+    // message text was ever logged. `CONFIGURE_GLOBALDEBUG` (id 7, with
+    // an `effect_id` of 0 for every effect) is the one this loader
+    // (frame generation 4.0.1) answers.
+    let debug = ConfigureGlobalDebug {
+        header: Header::new(CONFIGURE_GLOBALDEBUG),
+        effect_id: 0,
+        message: debug_message,
+        level: DEBUG_LEVEL_WARNINGS,
+    };
+    // SAFETY: a description that lives until the call returns; no
+    // context (`None`/null operates on the runtime's global state,
+    // `ffx_api.h`'s "If context is null, configure operates on any
+    // global state").
+    let result = unsafe { (api.configure)(std::ptr::null_mut(), &debug.header) };
+    if result != OK {
+        tracing::warn!(result, "FidelityFX: the runtime's debug message callback could not be set");
+    }
     let _ = API.set(api);
     let names = |kind| {
         let v: Vec<String> = versions(kind).into_iter().map(|(_, name)| name).collect();
