@@ -30,7 +30,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -50,6 +50,7 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -151,13 +152,19 @@ const _: () = {
 
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
-pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+pub(crate) fn flags(
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    picture: DXGI_FORMAT,
+    space: u32,
+) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
-        (hdr(picture), HIGH_DYNAMIC_RANGE),
+        (transfer(picture, space).0, HIGH_DYNAMIC_RANGE),
     ] {
         if on {
             flags |= flag;
@@ -166,11 +173,23 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
-fn hdr(picture: DXGI_FORMAT) -> bool {
-    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+/// Whether a picture of this format, presented by the title in the colour
+/// space `space` (`DXGI_COLOR_SPACE_TYPE`), is high dynamic range, with the
+/// transfer function and the luminance range (least, most, in nits) the
+/// generation is told for it. A half-float picture is linear scRGB; under
+/// HDR output (`crate::hdr`) the title's 10-bit picture is ST 2084, up to
+/// the peak it was told to tonemap for. A studio range one is not told as
+/// that: the generation has no word for its range.
+fn transfer(picture: DXGI_FORMAT, space: u32) -> (bool, u32, [f32; 2]) {
+    if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
+        // as they are in the runtime's linear colour.
+        (true, TRANSFER_SCRGB, [0.0, 80.0])
+    } else if picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::active() && crate::hdr::space_is_full_pq(space) {
+        (true, TRANSFER_PQ, [0.0, crate::hdr::title_peak().clamp(1.0, 10000.0)])
+    } else {
+        (false, TRANSFER_SRGB, [0.0, 0.0])
+    }
 }
 
 /// A frame generation context of the runtime's.
@@ -218,6 +237,9 @@ pub(crate) struct Frame<'a> {
     pub output: &'a ID3D12Resource,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
+    /// The colour space the title presents the picture in
+    /// (`DXGI_COLOR_SPACE_TYPE`).
+    pub space: u32,
     pub render: [u32; 2],
     /// As the title gives them to its upscaler: jitter in render pixels,
     /// the motion vectors' scale to pixels, the two plane distances in its
@@ -322,7 +344,7 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        let (_, transfer, luminance) = transfer(f.format, f.space);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -330,10 +352,8 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            transfer,
+            luminance,
             rect,
             frame,
         };

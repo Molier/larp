@@ -1404,6 +1404,12 @@ pub(crate) fn present(
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     p.window = (window, back);
+    if crate::hdr::active() && p.spaces.first() != spaces.first() {
+        // Nothing is generated between pictures of two encodings (the
+        // planes over them are not generated from).
+        p.anew = true;
+        p.earlier = None;
+    }
     if p.spaces != spaces {
         p.spaces = spaces.to_vec();
     }
@@ -1460,6 +1466,7 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
+    let picture_space = spaces.first().copied().unwrap_or(0);
     let wanted = Made {
         generator,
         picture,
@@ -1467,7 +1474,7 @@ pub(crate) fn present(
         flags: match generator {
             Generator::Dlss => 0,
             Generator::Fsr => {
-                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
+                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format, picture_space)
             }
         },
     };
@@ -1553,6 +1560,7 @@ pub(crate) fn present(
                             output: &pictures.generated[0],
                             size,
                             format,
+                            space: picture_space,
                             render: inputs.render,
                             jitter: inputs.jitter,
                             vectors_scale: inputs.vectors_scale,

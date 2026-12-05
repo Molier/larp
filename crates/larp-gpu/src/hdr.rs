@@ -394,6 +394,12 @@ pub(crate) fn space_is_hdr(space: u32) -> bool {
     matches!(space, SPACE_G10_P709 | SPACE_G2084_P2020 | SPACE_STUDIO_G2084_P2020)
 }
 
+/// Whether a plane presented in `space` is encoded in ST 2084 (PQ), full
+/// range.
+pub(crate) fn space_is_full_pq(space: u32) -> bool {
+    space == SPACE_G2084_P2020
+}
+
 /// How the pass decodes a plane (`DECODE_*` in the shader). A colour space
 /// that is not one of the RGB ones here (the YCbCr ones, HLG) is decoded by
 /// the plane's format, and said once.
@@ -759,6 +765,7 @@ mod tests {
         assert_eq!(decode(3, ten), DECODE_G22_P2020 | DECODE_STUDIO);
         assert_eq!(decode(2, ten), DECODE_G22_P709 | DECODE_STUDIO);
         assert_eq!(decode(2, DXGI_FORMAT_R8G8B8A8_UNORM), DECODE_G22_P709 | DECODE_STUDIO8);
+        assert!(space_is_full_pq(12) && !space_is_full_pq(14));
         assert_eq!(decode(1, DXGI_FORMAT_R16G16B16A16_FLOAT), DECODE_G10_P709);
         assert_eq!(decode(0, ten), DECODE_G22_P709);
         assert_eq!(decode(0, DXGI_FORMAT_R16G16B16A16_FLOAT), DECODE_G10_P709);
