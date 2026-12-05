@@ -448,6 +448,8 @@ pub(crate) enum Texel {
     Rgb10a2,
     /// Four half floats; the colours are made linear.
     Rgba16f,
+    /// Ten bits a colour holding PQ (the HDR10 back buffer, `crate::hdr`).
+    Pq10,
 }
 
 impl Texel {
@@ -486,6 +488,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    let codes = if texel == Texel::Pq10 { crate::hdr::panel_codes() } else { [0; 256] };
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -505,6 +508,11 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
                         let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
+                        out.add(4 * x).cast::<u32>().write_unaligned(v);
+                    }
+                    Texel::Pq10 => {
+                        let pq = |v: u8| u32::from(codes[usize::from(v)]);
+                        let v = pq(r) | pq(g) << 10 | pq(b) << 20 | 3 << 30;
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
@@ -580,6 +588,7 @@ mod copy {
         Some(match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
             DXGI_FORMAT_B8G8R8A8_UNORM => Texel::Bgra8,
+            DXGI_FORMAT_R10G10B10A2_UNORM if crate::hdr::back_is_pq() => Texel::Pq10,
             DXGI_FORMAT_R10G10B10A2_UNORM => Texel::Rgb10a2,
             DXGI_FORMAT_R16G16B16A16_FLOAT => Texel::Rgba16f,
             _ => return None,

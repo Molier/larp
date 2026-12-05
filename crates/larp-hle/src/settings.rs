@@ -216,6 +216,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // A gain in dB.
         Target::SpeakerGain => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        // auto, on or off, or the launcher's words for them.
+        Target::HdrMode => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => Some(0.0),
+            "1" | "on" | "true" => Some(1.0),
+            "2" | "auto" | "" => Some(2.0),
+            _ => None,
+        },
+        Target::HdrTonemapper => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "title" | "native" | "off" | "none" => Some(0.0),
+            "1" | "psychov" | "psycho" => Some(1.0),
+            _ => None,
+        },
+        // Any number of nits in the option's range, not only its choices.
+        Target::HdrPeak => text.trim().parse::<f64>().ok().filter(|v| (100.0..=10000.0).contains(v)),
+        Target::HdrPaperWhite => text.trim().parse::<f64>().ok().filter(|v| (80.0..=1000.0).contains(v)),
         // The levels down, 0 to 2, or one of the option's own values.
         Target::TextureDetail => match text.trim() {
             "0" => Some(0.0),
@@ -271,6 +286,17 @@ fn ours(target: Target, value: Option<f64>) {
             larp_core::i18n::set_language(tag);
         }
         Target::SpeakerGain => larp_loader::haptics::ask_speaker_gain(value.map(|v| v as f32)),
+        Target::HdrMode => larp_gpu::hdr::ask_mode(value.map(|v| v as u32)),
+        Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => {
+            match target {
+                Target::HdrTonemapper => larp_gpu::hdr::ask_tonemapper(value.map(|v| v as u32)),
+                Target::HdrPeak => larp_gpu::hdr::ask_peak(value),
+                _ => larp_gpu::hdr::ask_paper_white(value),
+            }
+            // The peak the title tonemaps for follows, through its settings
+            // manager ([`asking`]).
+            QUEUED.store(true, Ordering::Release);
+        }
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -313,6 +339,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::Language | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
         Target::SpeakerGain => larp_loader::haptics::speaker_status(),
+        Target::HdrMode | Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => larp_gpu::hdr::status(),
     }
 }
 
@@ -622,7 +649,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::Language
-            | Target::SpeakerGain => None,
+            | Target::SpeakerGain
+            | Target::HdrMode
+            | Target::HdrTonemapper
+            | Target::HdrPeak
+            | Target::HdrPaperWhite => None,
         }
     }
 }
@@ -659,9 +690,78 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::Language
-            | Target::SpeakerGain => {}
+            | Target::SpeakerGain
+            | Target::HdrMode
+            | Target::HdrTonemapper
+            | Target::HdrPeak
+            | Target::HdrPaperWhite => {}
         }
     }
+}
+
+/// The title's own HDR settings in the graphics part of a block, in the
+/// order of its settings descriptors (title+0x6C356B3 on, 44 bytes each:
+/// hdr, hdrIntensity, hdrPeakBrightnessUIDefaultNits,
+/// hdrPeakBrightnessGameDefaultNits, hdrPeakBrightnessManuallyChanged,
+/// hdrPeakBrightness, hdrBlackLevels, hdrFilmicMode, then gamma, whose place
+/// is known, 0x490): placed by that order and the fields' sizes, and checked
+/// against the values a block holds at the title's first apply
+/// ([`hdr_fields_check`]) before any is written.
+const HDR_FIELDS_AT: usize = 0x470;
+const HDR_MANUAL_AT: usize = 0x480;
+const HDR_PEAK_AT: usize = 0x484;
+
+/// The block's HDR fields lie where [`HDR_FIELDS_AT`] says (checked once).
+static HDR_FIELDS: AtomicBool = AtomicBool::new(false);
+/// The title peak last written, in nits (0: none).
+static TITLE_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Reads the title's HDR settings in `block`, logs them, and says whether
+/// they look like them: two flags (0 or 1), an intensity and black level
+/// from 0 to 100, three luminances from 100 to 10,000 nits.
+///
+/// # Safety
+/// As [`read`].
+unsafe fn hdr_fields_check(block: *const u8) -> bool {
+    // SAFETY: the caller's block; the offsets lie inside it.
+    let v: Vec<u32> = (0..8).map(|i| unsafe { read(block, HDR_FIELDS_AT + 4 * i, Kind::U32) } as u32).collect();
+    let flag = |x: u32| x & 0xFF <= 1;
+    let percent = |x: u32| x <= 100;
+    let nits = |x: u32| (100..=10000).contains(&x);
+    let ok = flag(v[0]) && percent(v[1]) && nits(v[2]) && nits(v[3]) && flag(v[4]) && nits(v[5]) && percent(v[6]) && flag(v[7]);
+    println!(
+        "settings       the title's HDR settings: hdr {}, intensity {}, peak defaults {} (interface) {} (game), \
+         set by hand {}, peak {}, black levels {}, filmic {}{}",
+        v[0] & 0xFF,
+        v[1],
+        v[2],
+        v[3],
+        v[4] & 0xFF,
+        v[5],
+        v[6],
+        v[7] & 0xFF,
+        if ok { "" } else { " (not as expected: the layer does not write them)" }
+    );
+    ok
+}
+
+/// Puts the peak the layer wants the title to tonemap for into `block`, as
+/// a peak set by hand, under HDR output; the peak, if it was put.
+///
+/// # Safety
+/// As [`write`].
+unsafe fn put_title_peak(block: *mut u8) -> Option<u32> {
+    if !HDR_FIELDS.load(Ordering::Relaxed) || !larp_gpu::hdr::active() {
+        return None;
+    }
+    let peak = larp_gpu::hdr::title_peak().round() as u32;
+    // SAFETY: the caller's.
+    unsafe {
+        write(block, HDR_MANUAL_AT, Kind::Bool, 1.0);
+        write(block, HDR_PEAK_AT, Kind::U32, f64::from(peak));
+    }
+    TITLE_PEAK.store(peak, Ordering::Relaxed);
+    Some(peak)
 }
 
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
@@ -676,6 +776,12 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    if first {
+        // SAFETY: the caller's block.
+        HDR_FIELDS.store(unsafe { hdr_fields_check(block) }, Ordering::Relaxed);
+    }
+    // SAFETY: the caller's block, writable.
+    let title_peak = unsafe { put_title_peak(block) };
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -705,6 +811,9 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+    }
+    if first && let Some(peak) = title_peak {
+        ours.push(format!("HDR peak brightness {peak} nits, set by hand (the layer's tonemapping)"));
     }
     if first {
         println!(
@@ -790,6 +899,18 @@ pub unsafe fn asking(manager: usize) {
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
+    }
+    // The peak the title tonemaps for, where the layer's HDR look changed it.
+    if larp_gpu::hdr::active()
+        && HDR_FIELDS.load(Ordering::Relaxed)
+        && TITLE_PEAK.load(Ordering::Relaxed) != larp_gpu::hdr::title_peak().round() as u32
+        // SAFETY: our copy, BLOCK_SIZE bytes; what the title holds, logged
+        // before the first change of ours.
+        && (TITLE_PEAK.load(Ordering::Relaxed) != 0 || unsafe { hdr_fields_check(block) })
+        // SAFETY: as above.
+        && let Some(peak) = unsafe { put_title_peak(block) }
+    {
+        given.push(format!("HDR peak brightness={peak}"));
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);

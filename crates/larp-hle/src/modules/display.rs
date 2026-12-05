@@ -57,22 +57,40 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR), 2: disabled (SDR).
+/// `XDisplayHdrModeInfo`: the luminance the title's tonemapper aims for.
+#[repr(C)]
+struct HdrModeInfo {
+    min_tone_map_luminance: f32,
+    max_tone_map_luminance: f32,
+    max_full_frame_tone_map_luminance: f32,
+}
+
+/// `XDisplayTryEnableHdrMode`: 1 (enabled) where the layer presents HDR
+/// (`larp_gpu::hdr`: `LARP_HDR`, and in `auto` an output of the host in HDR
+/// mode), with the luminance the title is to tonemap for; else 2
+/// (disabled), and the title renders SDR. The title asks once, as its
+/// device starts (title+0x5a38910 with a place for the info; at
+/// title+0x2481ca0, enumerating display modes, without one), and with HDR
+/// mode on it allows 10-bit and half-float pictures.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
-        if !info.is_null() {
-            // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
-            // SAFETY: title-provided out struct of 3 f32s.
-            unsafe {
-                let out = info.cast::<[f32; 3]>();
-                out.write([min, max, max_full]);
-            }
-        }
-        tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
-        return 1;
+    if !larp_gpu::hdr::enable() {
+        tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
+        return 2;
     }
-    tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+    let (min, max, full_frame) = larp_gpu::hdr::title_luminance();
+    let info = info.cast::<HdrModeInfo>();
+    if !info.is_null() {
+        // SAFETY: the title passes room for the info, or null.
+        unsafe {
+            info.write_unaligned(HdrModeInfo {
+                min_tone_map_luminance: min,
+                max_tone_map_luminance: max,
+                max_full_frame_tone_map_luminance: full_frame,
+            });
+        }
+    }
+    tracing::debug!(preference, min, max, full_frame, "HDR mode: enabled");
+    1
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app

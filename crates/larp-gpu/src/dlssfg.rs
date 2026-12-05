@@ -961,10 +961,13 @@ impl Presenting {
         };
         let Ok(back) = back else { return };
         let (size, format) = self.window;
+        // Under HDR output every plane is drawn by the HDR pass (`crate::hdr`).
+        let hdr = crate::hdr::active();
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport(size).is_none();
+            && crate::planes::aspect_viewport(size).is_none()
+            && !hdr;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, |list| {
@@ -984,7 +987,14 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                if hdr {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    let planes: Vec<(&ID3D12Resource, DXGI_FORMAT)> =
+                        std::iter::once((source, DXGI_FORMAT(pictures.made_for.2)))
+                            .chain(pictures.over.iter().map(|(plane, viewed)| (plane, *viewed)))
+                            .collect();
+                    crate::hdr::record(host, list, &back, size, format, &planes);
+                } else if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
@@ -1348,7 +1358,8 @@ fn switch(
 
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
-/// swap chain's, which fits `shown`. True: its picture is shown by us,
+/// pictures', which fits `shown`, and `back` the swap chain's (the same,
+/// but under HDR output, `crate::hdr`). True: its picture is shown by us,
 /// after the frames generated before it. False: the caller presents it as
 /// it always did (`plain`: it has to, the frame is read back at once), and
 /// nothing of ours waits to be shown.
@@ -1360,6 +1371,7 @@ pub(crate) fn present(
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
+    back: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
     let target = wanted();
@@ -1369,7 +1381,7 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
+    let each = switch(&mut presenting, host, swap_chain, (window, back), target);
     if each == 0 {
         return false;
     }
@@ -1380,7 +1392,7 @@ pub(crate) fn present(
     }
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
-    p.window = (window, format);
+    p.window = (window, back);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {

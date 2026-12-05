@@ -9,6 +9,7 @@ This fork integrates the Linux / AMD RADV / PlayStation controller / phone-call 
 5. **`feat/linux-launcher`** — Cross-compilation helper (`build.sh`), hardened Proton launcher (`launch-linux.sh` with `options.ini` support, fresh-prefix `libvkd3d-*` + 64-bit DXVK `dxgi.dll` handling, native `d3dcompiler_47.dll` install for host ray tracing, `SDL_JOYSTICK_DISABLE_UDEV=1` for mid-game controller hotplug inside `unshare -rn`, `LARP_NO_NETNS=1`, and concise failure diagnostics), and AMD RADV `vkd3d-proton` / `dxil-spirv` patches in `patches/`.
 6. **`feat/controller-hotplug`** — Startup diagnostic in `crates/larp-hle/src/modules/gameinput/sdl/hotplug.rs` that detects when Wine is running inside an isolated network namespace without `SDL_JOYSTICK_DISABLE_UDEV` and warns that hotplugged/woken controllers will not be seen.
 7. **`feat/dualsense-speaker`** — DualSense internal-speaker playback in `crates/larp-loader/src/{haptics,pad_audio,sony_pad}.rs`, ported from [VIctory-xmem#589](https://github.com/lobomfz/VIctory-xmem/pull/589). Recreates the PS5 build's mono `Pad` mix group with byte-checked patches to the title's mixer, so the controller-speaker sounds (effect route 6: phone, GPS, cop radio, some mini-game audio) play on channels 1 and 2 of the 4-ch USB endpoint beside the haptics, and unmutes the pad's speaker over HID. USB only. Configurable via `LARP_SPEAKER`, `LARP_SPEAKER_GAIN_DB`, and `LARP_SPEAKER_SCANNER`.
+8. **`feat/hdr-output`** — HDR10 output on Wine's Wayland driver in `crates/larp-gpu/src/hdr.rs` and `crates/larp-hle/src/modules/display.rs`: the title is told the display is in HDR mode, and its PQ planes are composited into an HDR10 swap chain. Peak brightness, paper white and an experimental RenoDX PsychoV tonemapper can be set from the F10 menu. See [HDR output](#hdr-output).
 
 ---
 
@@ -100,5 +101,56 @@ For AMD GPUs on Mesa RADV, apply the two patches in `patches/` to `vkd3d-proton`
 | `DSP_PASS` (`LARP_DSP_PASS`) | `4` | Phone-call DSP fix (`4` = short-IR phone streams, `0` = disabled) |
 | `DSP_PASS_GAIN` (`LARP_DSP_PASS_GAIN`) | `5.0` | Phone-call DSP gain multiplier |
 | `DSP_PHONE` (`LARP_DSP_PHONE`) | `300,3400` | Telephone band-pass `low,high` Hz (`0` = dry voice) |
+| `WAYLAND` | `0` | Set `1` to use Wine's Wayland driver (`winewayland.drv`) instead of XWayland; needed for HDR on a Wayland desktop |
+| `HDR` (`LARP_HDR`) | `auto` | HDR output: `auto` turns on when a host output reports HDR10 (Wayland driver + compositor HDR on), `on` forces it (also sets `DXVK_HDR=1`), `off` keeps SDR |
+| `HDR_PEAK` (`LARP_HDR_PEAK`) | `1000` | Display peak brightness in nits (swap chain metadata and the tonemapper's target) |
+| `HDR_PAPER_WHITE` (`LARP_HDR_PAPER_WHITE`) | `203` | Game brightness: nits of SDR white / BT.2408 reference white |
+| `HDR_UI_WHITE` (`LARP_HDR_UI_WHITE`) | paper white | Brightness of SDR interface planes and the layer's own panels |
+| `HDR_TONEMAP` (`LARP_HDR_TONEMAP`) | `title` | `title`: the title tonemaps for the peak; `psychov`: the title is told the peak too and RenoDX's PsychoV (test 17) maps its picture to it (experimental, see below) |
 | `LARP_NO_NETNS` | `0` | Set `1` to disable `unshare -rn` network isolation |
 | `SDL_JOYSTICK_DISABLE_UDEV` | `1` (in netns) | Watch `/dev/input` so hotplugged/woken pads reach Wine inside `unshare -rn` |
+
+---
+
+## HDR output
+
+The title has native HDR (`XDisplayTryEnableHdrMode`); the layer used to answer
+"disabled". Now (`crates/larp-gpu/src/hdr.rs`, `crates/larp-hle/src/modules/display.rs`):
+
+- At device start the title asks for HDR mode. With `HDR=auto` the layer says
+  "enabled" when a DXGI output reports `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`,
+  and gives the title `peak × 203 / paper white` nits as the display's tone-map
+  luminance (with either tonemapper).
+- The title then presents an `R10G10B10A2` plane in colour space 12 (PQ, BT.2020).
+- The swap chain is made `R10G10B10A2` with `SetColorSpace1(G2084_P2020)` and HDR10
+  metadata. Every present goes through one pass (`hdr/composite.hlsl`, compiled
+  with dxc at build time). The pass decodes each plane by its colour space and
+  scales the picture to paper white, or runs PsychoV with `HDR_TONEMAP=psychov`.
+  It blends SDR planes over the picture in gamma 2.2 at UI white, then encodes PQ.
+  Frame generation's presents use the same pass. The layer's own panels are
+  written as PQ.
+- If the swap chain refuses HDR10, the same pass tonemaps to SDR, so a title that
+  was told HDR is never shown with the wrong encoding.
+
+The settings menu (F10, Picture page) and `settings.ini` have **HDR output**
+(auto/on/off, at the next start), **HDR tonemapper** (title/psychov), **HDR peak
+brightness** and **HDR paper white**. The last three apply live: the pass and the HDR10
+metadata change at the next frame. The peak the title tonemaps for is written into its
+own settings block (`hdrPeakBrightness` at 0x484 with `hdrPeakBrightnessManuallyChanged`
+at 0x480, checked against the expected values at the title's first apply) through its
+settings manager. An `HDR_*` launcher variable fixes its option, and the menu then shows
+it as "environment".
+
+On KDE Plasma (Wayland) with HDR enabled in Display Settings, add `WAYLAND=1` to
+`run.conf`. GE-Proton 10+ detects HDR outputs from the Wayland driver itself; with
+other Proton builds use `HDR=on`. PsychoV is vendored unchanged from RenoDX
+(MIT, `crates/larp-gpu/src/hdr/renodx/LICENSE`).
+
+> **PsychoV is experimental.** This is not a full RenoDX-style retrofit. RenoDX
+> replaces a game's own tonemapper so that PsychoV gets the untonemapped scene.
+> Here PsychoV runs after the title has already tonemapped its picture for the
+> peak, so it acts as a second curve over the title's. Highlights end up a
+> little more compressed, and colours shift. Telling the title 10,000 nits
+> instead blew highlights out. The full retrofit (replacing the title's
+> tonemap shader through the layer's shader replacement) is not done yet.
+> Until then, `title` is the recommended tonemapper.

@@ -1,131 +1,706 @@
-//! HDR10 presentation (`LARP_HDR=1`): queries the host display's HDR luminance
-//! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
-//! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+//! HDR output: the title told that the display is in HDR mode, its planes
+//! presented through an HDR10 swap chain (ST 2084, BT.2020).
 //!
-//! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
+//! The title asks for HDR mode once, as its device starts
+//! (`XDisplayTryEnableHdrMode`, `larp-hle` `display`), before the swap chain
+//! exists; with HDR mode on it takes the luminance it is told as the
+//! display's (its tonemapper's peak) and may render its picture in 10-bit or
+//! half-float formats, presenting each plane with a colour space
+//! (`D3D12XBOX_PRESENT_PLANE_PARAMETERS::ColorSpace`, `crate::queue`).
+//!
+//! Here every present is drawn by one pass (`hdr/composite.hlsl`): each
+//! plane decoded by its colour space, the picture scaled to paper white (and,
+//! with PsychoV, tonemapped to the peak), the planes over it blended in SDR
+//! gamma relative to the interface's white, and the result written as PQ.
+//! The same pass writes SDR where the swap chain refuses HDR10, so a title
+//! told HDR is never shown with the wrong encoding.
+//!
+//! Settings (the layer's settings file and menu, `larp-hle` `settings`;
+//! the `LARP_*` variable of each wins over both):
+//!
+//! - `hdr` (`LARP_HDR`): `auto` (default; HDR where an output of the host
+//!   reports the HDR10 colour space: on Wine, its Wayland driver with the
+//!   compositor's HDR on), `on`, `off`. Taken at the title's asking, once.
+//! - `hdr_tonemapper` (`LARP_HDR_TONEMAP`): `title` (default; the title
+//!   tonemaps for the peak) or `psychov` (experimental: RenoDX's PsychoV
+//!   maps to the peak a picture the title already tonemapped for it; not
+//!   RenoDX's full retrofit, which takes the title's picture before its own
+//!   tonemapper).
+//! - `hdr_peak` (`LARP_HDR_PEAK`): the display's peak in nits, 1000.
+//! - `hdr_paper_white` (`LARP_HDR_PAPER_WHITE`): nits of SDR white, 203
+//!   (BT.2408).
+//! - `LARP_HDR_UI_WHITE` alone: nits of the interface's white; paper white.
+//!
+//! The last three change while the title runs: the pass and the swap
+//! chain's metadata at the next present, and the peak the title tonemaps
+//! for through its own settings ([`title_peak`], written by `larp-hle`).
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
-};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
-};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
-static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The swap chain's format while HDR output is on.
+pub(crate) const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
 
-/// Whether HDR10 output was opted in via `LARP_HDR=1`.
-pub fn hdr_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_HDR").is_some_and(|v| v == "1")
-            || std::env::var_os("DARNER_HDR").is_some_and(|v| v == "1")
-    })
+/// The nits an HDR picture's diffuse white is taken to be at (BT.2408's
+/// reference white): what paper white scales from.
+const REFERENCE: f32 = 203.0;
+
+/// The gamma SDR planes are decoded and blended with.
+const SDR_GAMMA: f32 = 2.2;
+
+/// The defaults of the peak and paper white, in nits.
+pub const DEFAULT_PEAK: f32 = 1000.0;
+pub const DEFAULT_PAPER_WHITE: f32 = REFERENCE;
+
+const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hdr_vs.dxil"));
+const PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hdr_ps.dxil"));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tonemapper {
+    /// The title's own, told the peak.
+    Title,
+    /// RenoDX's PsychoV (test 17), over a picture the title tonemapped for
+    /// the peak too (experimental; see the module's comment).
+    PsychoV,
 }
 
-/// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
-pub fn hdr_active() -> bool {
-    HDR_ACTIVE.load(Ordering::Relaxed)
-}
+/// What the settings ask for: HDR mode (0 off, 1 on, 2 auto), the
+/// tonemapper (0 the title's, 1 PsychoV), the peak and paper white (an
+/// `f32`'s bits).
+static MODE: AtomicU32 = AtomicU32::new(2);
+static TONEMAPPER: AtomicU32 = AtomicU32::new(0);
+static PEAK: AtomicU32 = AtomicU32::new(DEFAULT_PEAK.to_bits());
+static PAPER_WHITE: AtomicU32 = AtomicU32::new(DEFAULT_PAPER_WHITE.to_bits());
+/// Changes of the look since the start: the swap chain's metadata is set
+/// again when it has seen fewer.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
-pub fn paper_white() -> f32 {
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("LARP_HDR_PAPER_WHITE")
-            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
-    })
-}
-
-fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
+/// Asks for HDR mode: 0 off, 1 on, 2 (and `None`) where the host's display
+/// is in HDR mode. Taken when the title asks, once.
+pub fn ask_mode(mode: Option<u32>) {
+    MODE.store(mode.unwrap_or(2).min(2), Ordering::Relaxed);
+    if ENABLED.get().is_some() {
+        tracing::info!("HDR: output mode changed; it takes effect at the next start");
     }
 }
 
-/// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `LARP_HDR=1` and the Windows display is in HDR mode.
-pub fn display_info() -> Option<[f32; 3]> {
-    static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
-    *INFO.get_or_init(|| {
-        if !hdr_enabled() {
-            return None;
-        }
-        let Some(d) = output_desc() else {
-            tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
-            return None;
-        };
+/// Asks for a tonemapper: 0 (and `None`) the title's, 1 PsychoV.
+pub fn ask_tonemapper(tonemapper: Option<u32>) {
+    if TONEMAPPER.swap(tonemapper.unwrap_or(0).min(1), Ordering::Relaxed) != tonemapper.unwrap_or(0).min(1) {
+        changed();
+    }
+}
+
+/// Asks for a peak in nits (`None`: 1000), 100 to 10,000.
+pub fn ask_peak(nits: Option<f64>) {
+    let v = nits.map_or(DEFAULT_PEAK, |n| (n as f32).clamp(100.0, 10000.0));
+    if PEAK.swap(v.to_bits(), Ordering::Relaxed) != v.to_bits() {
+        changed();
+    }
+}
+
+/// Asks for a paper white in nits (`None`: 203), 80 to 1000.
+pub fn ask_paper_white(nits: Option<f64>) {
+    let v = nits.map_or(DEFAULT_PAPER_WHITE, |n| (n as f32).clamp(80.0, 1000.0));
+    if PAPER_WHITE.swap(v.to_bits(), Ordering::Relaxed) != v.to_bits() {
+        changed();
+    }
+}
+
+fn changed() {
+    CHANGES.fetch_add(1, Ordering::Relaxed);
+    if active() {
+        let l = look();
         tracing::info!(
-            color_space = d.ColorSpace.0,
-            min_nits = d.MinLuminance,
-            max_nits = d.MaxLuminance,
-            max_full_nits = d.MaxFullFrameLuminance,
-            "HDR display output queried via DXGI"
+            tonemapper = ?l.tonemapper,
+            peak = l.peak,
+            paper_white = l.paper_white,
+            title_peak = title_peak(),
+            "HDR: the look changed"
         );
-        if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
-            tracing::warn!(
-                color_space = d.ColorSpace.0,
-                "HDR: Windows display is not in HDR mode; falling back to SDR"
-            );
-            return None;
+    }
+}
+
+/// How the picture is mapped to the display, as asked now.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub tonemapper: Tonemapper,
+    pub peak: f32,
+    pub paper_white: f32,
+    pub ui_white: f32,
+}
+
+/// `LARP_HDR_UI_WHITE`, read once.
+fn ui_white_fixed() -> Option<f32> {
+    static FIXED: OnceLock<Option<f32>> = OnceLock::new();
+    *FIXED.get_or_init(|| {
+        let text = std::env::var("LARP_HDR_UI_WHITE").ok()?;
+        match text.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() => Some(v.clamp(80.0, 1000.0)),
+            _ => {
+                tracing::warn!(value = text, "HDR: LARP_HDR_UI_WHITE is not a number; paper white is used");
+                None
+            }
         }
-        let override_max = std::env::var("LARP_HDR_MAX_NITS")
-            .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .map(|n| n.clamp(200.0, 10_000.0));
-        let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
-            d.MinLuminance
-        } else {
-            0.001
-        };
-        let mut max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
-            d.MaxLuminance
-        } else {
-            1000.0
-        };
-        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
-            d.MaxFullFrameLuminance
-        } else {
-            max
-        };
-        if let Some(m) = override_max {
-            max = m;
-            max_full = max_full.min(m);
-        }
-        Some([min, max, max_full])
     })
 }
 
-/// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
-/// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
-pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
-    let cs = if want_hdr {
-        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-    } else {
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-    };
-    let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
-    if want_hdr {
-        if ok {
-            tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
-        } else {
-            tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
+/// The look asked for now.
+pub fn look() -> Look {
+    let paper_white = f32::from_bits(PAPER_WHITE.load(Ordering::Relaxed));
+    Look {
+        tonemapper: if TONEMAPPER.load(Ordering::Relaxed) == 1 { Tonemapper::PsychoV } else { Tonemapper::Title },
+        peak: f32::from_bits(PEAK.load(Ordering::Relaxed)).max(paper_white),
+        paper_white,
+        ui_white: ui_white_fixed().unwrap_or(paper_white),
+    }
+}
+
+/// Whether the pass was compiled (`build.rs`: not without dxc).
+fn compiled() -> bool {
+    !VS.is_empty() && !PS.is_empty()
+}
+
+/// Whether the title is in HDR mode: decided once, at its asking (or at the
+/// first present, if it never asks: then not).
+static ENABLED: OnceLock<bool> = OnceLock::new();
+
+/// Why HDR output is off, for the menu.
+static OFF_BECAUSE: OnceLock<&'static str> = OnceLock::new();
+
+/// Decides HDR mode, once, and says whether it is on: what the title's
+/// `XDisplayTryEnableHdrMode` answers.
+pub fn enable() -> bool {
+    *ENABLED.get_or_init(|| {
+        let off = |why: &'static str| {
+            let _ = OFF_BECAUSE.set(why);
+            false
+        };
+        let on = match MODE.load(Ordering::Relaxed) {
+            0 => off("off"),
+            _ if !compiled() => {
+                tracing::warn!("HDR: off, the layer was built without its HDR pass (no dxc at build time)");
+                off("built without the HDR pass")
+            }
+            1 => true,
+            _ => {
+                let found = host_output_hdr();
+                if found.is_none() {
+                    tracing::info!(
+                        "HDR: off, no output of the host is in HDR mode (on Linux: Wine's Wayland driver, with the compositor's HDR on; or LARP_HDR=on)"
+                    );
+                    off("no display in HDR mode (WAYLAND=1 and the compositor's HDR on?)")
+                } else {
+                    true
+                }
+            }
+        };
+        if on {
+            let l = look();
+            tracing::info!(
+                paper_white = l.paper_white,
+                ui_white = l.ui_white,
+                peak = l.peak,
+                tonemapper = ?l.tonemapper,
+                title_peak = title_peak(),
+                "HDR: on; the title renders HDR and the layer presents HDR10"
+            );
         }
+        on
+    })
+}
+
+/// Whether presents go through the HDR pass.
+pub fn active() -> bool {
+    ENABLED.get().copied().unwrap_or(false)
+}
+
+/// How HDR output stands, a line for the menu.
+pub fn status() -> String {
+    match ENABLED.get() {
+        None => "decided when the title starts its device".to_owned(),
+        Some(false) => format!("off: {}", OFF_BECAUSE.get().copied().unwrap_or("off")),
+        Some(true) => {
+            let l = look();
+            let shown = if HDR10.load(Ordering::Relaxed) { "HDR10" } else { "SDR (the swap chain refused HDR10)" };
+            match l.tonemapper {
+                Tonemapper::Title => format!(
+                    "{shown}; the title tonemaps for {:.0} nits, shown at a peak of {:.0}, paper white {:.0}",
+                    title_peak(),
+                    l.peak,
+                    l.paper_white
+                ),
+                Tonemapper::PsychoV => format!(
+                    "{shown}; PsychoV (experimental) over the title's tonemapping, to a peak of {:.0} nits, paper white {:.0}",
+                    l.peak, l.paper_white
+                ),
+            }
+        }
+    }
+}
+
+/// The peak the title is to tonemap for, in nits: the pass scales an HDR
+/// picture by paper white / [`REFERENCE`], so the peak divided by that. The
+/// same with PsychoV: told 10,000 nits, the title's own curve pushes its
+/// highlights far up, which PsychoV then crowds at the peak (blown out).
+pub fn title_peak() -> f32 {
+    let l = look();
+    (l.peak * REFERENCE / l.paper_white).min(10000.0)
+}
+
+/// The luminance the title is told the display has at its asking (min,
+/// max, max full frame; `XDisplayHdrModeInfo`).
+pub fn title_luminance() -> (f32, f32, f32) {
+    let max = title_peak();
+    (0.0, max, max)
+}
+
+/// The peak luminance of the first output of the host in the HDR10 colour
+/// space, if one is.
+fn host_output_hdr() -> Option<f32> {
+    // SAFETY: plain object creation and queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        for a in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+            for o in 0.. {
+                let Ok(output) = adapter.EnumOutputs(o) else { break };
+                let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) else { continue };
+                tracing::debug!(
+                    adapter = a,
+                    output = o,
+                    colour_space = desc.ColorSpace.0,
+                    max_luminance = desc.MaxLuminance,
+                    max_full_frame = desc.MaxFullFrameLuminance,
+                    bits = desc.BitsPerColor,
+                    "HDR: a host output"
+                );
+                if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                    tracing::info!(
+                        max_luminance = desc.MaxLuminance,
+                        "HDR: the host's output is in HDR mode (its reported peak; LARP_HDR_PEAK sets the one used)"
+                    );
+                    return Some(desc.MaxLuminance);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Whether the swap chain presents HDR10; false: the pass writes SDR.
+static HDR10: AtomicBool = AtomicBool::new(false);
+/// The changes of the look the swap chain's metadata was set for.
+static METADATA_FOR: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the swap chain up again where the look changed since it was
+/// ([`prepare`]): at each present under HDR output.
+pub(crate) fn refresh(swap_chain: &IDXGISwapChain3) {
+    if METADATA_FOR.load(Ordering::Relaxed) != CHANGES.load(Ordering::Relaxed) {
+        prepare(swap_chain);
+    }
+}
+
+/// Sets the swap chain's colour space and metadata for HDR10, at its making
+/// and after each resize. False if it cannot present HDR10: then the pass
+/// writes SDR (said once).
+pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
+    METADATA_FOR.store(CHANGES.load(Ordering::Relaxed), Ordering::Relaxed);
+    let c = look();
+    let space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    // SAFETY: our swap chain.
+    let set = unsafe {
+        swap_chain
+            .CheckColorSpaceSupport(space)
+            .ok()
+            .filter(|s| s & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0)
+            .is_some()
+            && swap_chain.SetColorSpace1(space).is_ok()
+    };
+    let was = HDR10.swap(set, Ordering::Relaxed);
+    if !set {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "HDR: the swap chain cannot present HDR10 (is the compositor's HDR on, and Wine's Wayland driver in use?); the title's HDR picture is tonemapped to SDR"
+            );
+        }
+        return false;
+    }
+    // BT.2020 primaries and D65 in 0.00002 units; luminances in nits, the
+    // least in 0.0001 nits.
+    let metadata = DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: [35400, 14600],
+        GreenPrimary: [8500, 39850],
+        BluePrimary: [6550, 2300],
+        WhitePoint: [15635, 16450],
+        MaxMasteringLuminance: c.peak as u32,
+        MinMasteringLuminance: 0,
+        MaxContentLightLevel: c.peak as u16,
+        MaxFrameAverageLightLevel: c.paper_white.min(c.peak) as u16,
+    };
+    // SAFETY: plain bytes of a plain structure for the call.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const metadata).cast::<u8>(),
+            std::mem::size_of::<DXGI_HDR_METADATA_HDR10>(),
+        )
+    };
+    // SAFETY: our swap chain.
+    let meta = swap_chain
+        .cast::<IDXGISwapChain4>()
+        .and_then(|s| unsafe { s.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) });
+    if !was {
+        tracing::info!(metadata = meta.is_ok(), peak = c.peak, "HDR: the swap chain presents HDR10 (ST 2084, BT.2020)");
+    } else {
+        tracing::debug!(metadata = meta.is_ok(), peak = c.peak, "HDR: the swap chain's metadata set again");
+    }
+    true
+}
+
+/// The colour spaces of the planes of the last present, in the order the
+/// pass lays them (`crate::queue`): what the frames generated after it are
+/// shown with too.
+static SPACES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+
+/// Notes the colour spaces of a present's planes, the picture's first.
+pub(crate) fn presented(spaces: &[u32]) {
+    for (i, at) in SPACES.iter().enumerate() {
+        at.store(spaces.get(i).copied().unwrap_or(0), Ordering::Relaxed);
+    }
+    static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != spaces {
+        tracing::info!(?spaces, "HDR: the planes' colour spaces (DXGI_COLOR_SPACE_TYPE), the picture's first");
+        *last = spaces.to_vec();
+    }
+}
+
+/// How the pass decodes a plane (`DECODE_*` in the shader).
+fn decode(space: u32, format: DXGI_FORMAT) -> u32 {
+    match space {
+        // RGB_FULL_G2084_NONE_P2020, RGB_STUDIO_G2084_NONE_P2020.
+        12 | 13 => 2,
+        // RGB_FULL_G10_NONE_P709 (scRGB).
+        1 => 1,
+        // RGB_FULL_G22_NONE_P2020, RGB_STUDIO_G22_NONE_P2020.
+        17 | 14 => 3,
+        // A half-float plane said to be in gamma: taken as linear, as half
+        // floats are on PC.
+        _ if format == DXGI_FORMAT_R16G16B16A16_FLOAT => 1,
+        _ => 0,
+    }
+}
+
+/// The pass's constants, in the shader's order.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Constants {
+    base_decode: u32,
+    over_count: u32,
+    over_decode: [u32; 2],
+    paper_white: f32,
+    ui_white: f32,
+    peak: f32,
+    tonemap: u32,
+    output: u32,
+    reference: f32,
+    sdr_gamma: f32,
+    pad: u32,
+}
+const CONSTANTS: u32 = (std::mem::size_of::<Constants>() / 4) as u32;
+const _: () = assert!(CONSTANTS == 12);
+
+/// Planes a draw reads: the picture and two over it.
+const PLANES: u32 = 3;
+/// Draws whose views the heap holds at once, used as a ring: a draw's
+/// views last until its list has run.
+const DRAWS: u32 = 64;
+
+struct Pass {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+    root: ID3D12RootSignature,
+    made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
+
+fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| match Pass::new(device) {
+        Ok(pass) => Some(pass),
+        Err(e) => {
+            tracing::warn!(error = %e, "HDR: no pass to present with; nothing is shown");
+            None
+        }
+    })
+    .as_ref()
+}
+
+impl Pass {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: PLANES,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: CONSTANTS },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+        ];
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 0,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        // SAFETY: the description points at the live parameters, range and
+        // sampler; the blob's bytes are used before it is dropped; plain
+        // heap creation and queries.
+        unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+            let blob = blob.ok_or_else(windows::core::Error::empty)?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: PLANES * DRAWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            Ok(Pass {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+                root,
+                made: Mutex::default(),
+            })
+        }
+    }
+
+    /// The pipeline that draws into a target of `format`.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == format.0) {
+            return pipeline.clone();
+        }
+        let pipeline = match self.make(device, format) {
+            Ok(pipeline) => Some(pipeline),
+            Err(e) => {
+                tracing::warn!(error = %e, format = format.0, "HDR: no pipeline for the pass; nothing is shown");
+                None
+            }
+        };
+        made.push((format.0, pipeline.clone()));
+        pipeline
+    }
+
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+        let mut blending = D3D12_BLEND_DESC::default();
+        blending.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
+        targets[0] = format;
+        // SAFETY: the description points at live data through the call.
+        unsafe {
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&self.root),
+                VS: code(VS),
+                PS: code(PS),
+                BlendState: blending,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: targets,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            device.CreateGraphicsPipelineState(&desc)
+        }
+    }
+}
+
+/// Records into `list`, a list of the layer's own, the draw of `planes`
+/// (each a texture readable by pixel shaders and the format it is viewed
+/// in; the picture first, the others over it in order, two at most) over
+/// all of `back`, a render target of `size` and `format`. Sets the list's
+/// descriptor heap, root signature, pipeline, target, viewport, scissor and
+/// topology and puts none of them back. False if nothing was drawn.
+pub(crate) fn record(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    planes: &[(&ID3D12Resource, DXGI_FORMAT)],
+) -> bool {
+    let Some((base, overs)) = planes.split_first() else { return false };
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format) else { return false };
+    if overs.len() > 2 {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::warn!(planes = planes.len(), "HDR: more than three planes; the later ones are not shown (said once)");
+        }
+    }
+    let c = look();
+    let space = |i: usize| SPACES[i].load(Ordering::Relaxed);
+    let constants = Constants {
+        base_decode: decode(space(0), base.1),
+        over_count: overs.len().min(2) as u32,
+        over_decode: [
+            overs.first().map_or(0, |o| decode(space(1), o.1)),
+            overs.get(1).map_or(0, |o| decode(space(2), o.1)),
+        ],
+        paper_white: c.paper_white,
+        ui_white: c.ui_white,
+        peak: c.peak,
+        tonemap: u32::from(c.tonemapper == Tonemapper::PsychoV),
+        output: u32::from(!HDR10.load(Ordering::Relaxed)),
+        reference: REFERENCE,
+        sdr_gamma: SDR_GAMMA,
+        pad: 0,
+    };
+    let first = (pass.next.fetch_add(1, Ordering::Relaxed) % DRAWS) * PLANES;
+    // SAFETY: an open list; slots of our heap; live resources and objects
+    // (the pass's own live as long as the process).
+    unsafe {
+        for i in 0..PLANES {
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((first + i) * pass.step) as usize };
+            let plane = planes.get(i as usize);
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: plane.map_or(DXGI_FORMAT_R8G8B8A8_UNORM, |p| p.1),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            host.device.CreateShaderResourceView(plane.map(|p| p.0), Some(&view), cpu);
+            crate::shows::wrote(cpu, plane.map(|p| p.0), "as the HDR pass's view of a plane");
+        }
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(first * pass.step) };
+        let target = host.rtv(0, Some(back), None);
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&pass.root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRootDescriptorTable(0, gpu);
+        list.SetGraphicsRoot32BitConstants(1, CONSTANTS, (&raw const constants).cast(), 0);
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: size[0] as f32,
+            Height: size[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+    true
+}
+
+/// The 10-bit codes of the 8-bit sRGB values of the layer's own panels
+/// (`crate::overlay`) in the HDR10 back buffer: their white at the
+/// interface's white. The panels' colours are not moved to BT.2020's
+/// primaries (their greys and white are exact; their few colours a little
+/// more saturated).
+pub(crate) fn panel_codes() -> [u16; 256] {
+    static CODES: Mutex<Option<(u32, [u16; 256])>> = Mutex::new(None);
+    let white = look().ui_white;
+    let mut made = CODES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((for_white, codes)) = *made
+        && for_white == white.to_bits()
+    {
+        return codes;
+    }
+    let mut codes = [0; 256];
+    for (i, code) in codes.iter_mut().enumerate() {
+        let linear = (i as f32 / 255.0).powf(SDR_GAMMA);
+        *code = (pq(linear * white) * 1023.0).round() as u16;
+    }
+    *made = Some((white.to_bits(), codes));
+    codes
+}
+
+/// Whether the back buffer holds PQ: the layer's panels are encoded so.
+pub(crate) fn back_is_pq() -> bool {
+    active() && HDR10.load(Ordering::Relaxed)
+}
+
+/// ST 2084: nits to a code value in [0, 1].
+fn pq(nits: f32) -> f32 {
+    const M1: f32 = 0.159_301_76;
+    const M2: f32 = 78.843_75;
+    const C1: f32 = 0.835_937_5;
+    const C2: f32 = 18.851_562;
+    const C3: f32 = 18.6875;
+    let y = (nits / 10000.0).clamp(0.0, 1.0).powf(M1);
+    ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pq;
+
+    #[test]
+    fn pq_reference_points() {
+        // 0, 100 and 203 nits, and 10,000 (BT.2100 / BT.2408 tables).
+        assert!(pq(0.0) < 1e-6);
+        assert!((pq(100.0) - 0.508).abs() < 0.001);
+        assert!((pq(203.0) - 0.58).abs() < 0.001);
+        assert!((pq(10000.0) - 1.0).abs() < 1e-6);
     }
 }

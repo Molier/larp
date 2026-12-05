@@ -21,6 +21,14 @@ Optional environment variables:
   VKD3D_FORCE_WAVE32=1|0               Force Wave32 on AMD RADV (default: 1)
   VKD3D_CONFIG=...                     Default: dxr11,no_descriptor_heap
   LARP_NO_NETNS=1                      Disable unshare -rn network namespace isolation
+  WAYLAND=1|0                          Use Wine's Wayland driver instead of XWayland (default: 0;
+                                       needed for HDR on a Wayland desktop)
+  HDR=auto|on|off                      HDR output (default: auto, on when the display reports HDR:
+                                       WAYLAND=1 with the compositor's HDR on; on also sets DXVK_HDR=1)
+  HDR_PEAK=1000                        Display peak brightness in nits
+  HDR_PAPER_WHITE=203                  Paper white (game brightness) in nits
+  HDR_UI_WHITE=<paper white>           Interface brightness in nits
+  HDR_TONEMAP=title|psychov            Tonemapper: the title's own (told the peak), or RenoDX PsychoV (experimental)
   SDL_JOYSTICK_DISABLE_UDEV=1|0        Watch /dev/input so hotplugged pads work inside unshare -rn (default: 1)
   WINEDEBUG=...                        Wine debug channels (default: fixme-all)
   SONY_PAD=0                           Disable native DualSense/DS4 direct HID (use SDL/XInput)
@@ -616,8 +624,36 @@ export VKD3D_CONFIG="${VKD3D_CONFIG:-dxr11,no_descriptor_heap}"
 # Harmless on NVIDIA GPUs (already max=32). Set VKD3D_FORCE_WAVE32=0 to disable.
 export VKD3D_FORCE_WAVE32="${VKD3D_FORCE_WAVE32:-1}"
 
+# Wine's Wayland driver (WAYLAND=1), as GE-Proton's PROTON_ENABLE_WAYLAND sets it up: a native
+# Wayland window, which HDR output on a Wayland desktop needs (XWayland windows are SDR).
+WAYLAND_MODE="x11"
+if [ "${WAYLAND:-0}" = "1" ]; then
+  if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    echo "warning: WAYLAND=1 but WAYLAND_DISPLAY is not set; using X11" >&2
+  elif [ ! -f "$PROTON_LIB/lib/wine/x86_64-unix/winewayland.so" ] && [ ! -f "$PROTON_LIB/lib64/wine/x86_64-unix/winewayland.so" ]; then
+    echo "warning: WAYLAND=1 but $(basename "$PROTON") has no winewayland.so; using X11" >&2
+  else
+    WAYLAND_MODE="wayland"
+    export WINE_GRAPHICS_DRIVER=wayland
+    export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;winewayland.drv=b"
+    export WINE_DISABLE_FULLSCREEN_HACK=1
+    # GE-Proton's layer that lets Wine give the driver the HDR swapchain's colour space.
+    HDR_LAYER_DIR="$PROTON_LIB/share/hdr-colorspace/explicit_layer.d"
+    if [ -d "$HDR_LAYER_DIR" ] && [ "${DISABLE_WINE_HDR_COLORSPACE_LAYER:-0}" = "0" ]; then
+      export VK_ADD_LAYER_PATH="${VK_ADD_LAYER_PATH:+$VK_ADD_LAYER_PATH:}$HDR_LAYER_DIR"
+      if [ -n "${VK_LAYER_PATH:-}" ]; then export VK_LAYER_PATH="$VK_LAYER_PATH:$HDR_LAYER_DIR"; fi
+      export WINE_HDR_COLORSPACE_LAYER=1
+    fi
+  fi
+fi
+
 # Save supported user overrides before cleaning inherited LARP_* variables
 NO_NETNS="${LARP_NO_NETNS:-0}"
+USER_HDR="${HDR:-${LARP_HDR:-}}"
+USER_HDR_PEAK="${HDR_PEAK:-${LARP_HDR_PEAK:-}}"
+USER_HDR_PAPER_WHITE="${HDR_PAPER_WHITE:-${LARP_HDR_PAPER_WHITE:-}}"
+USER_HDR_UI_WHITE="${HDR_UI_WHITE:-${LARP_HDR_UI_WHITE:-}}"
+USER_HDR_TONEMAP="${HDR_TONEMAP:-${LARP_HDR_TONEMAP:-}}"
 USER_SONY_PAD="${SONY_PAD:-${LARP_SONY_PAD:-}}"
 USER_DUALSENSE_RUMBLE="${DUALSENSE_RUMBLE:-${LARP_DUALSENSE_RUMBLE:-}}"
 USER_HAPTICS_GAIN_DB="${HAPTICS_GAIN_DB:-${LARP_HAPTICS_GAIN_DB:-}}"
@@ -656,6 +692,15 @@ if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_
 if [ -n "$USER_DSP_PASS_MAX_IR" ]; then export LARP_DSP_PASS_MAX_IR="$USER_DSP_PASS_MAX_IR"; fi
 if [ -n "$USER_DSP_PHONE" ]; then export LARP_DSP_PHONE="$USER_DSP_PHONE"; fi
 if [ -n "$USER_DSP_LOG" ]; then export LARP_DSP_LOG="$USER_DSP_LOG"; fi
+if [ -n "$USER_HDR" ]; then export LARP_HDR="$USER_HDR"; fi
+if [ -n "$USER_HDR_PEAK" ]; then export LARP_HDR_PEAK="$USER_HDR_PEAK"; fi
+if [ -n "$USER_HDR_PAPER_WHITE" ]; then export LARP_HDR_PAPER_WHITE="$USER_HDR_PAPER_WHITE"; fi
+if [ -n "$USER_HDR_UI_WHITE" ]; then export LARP_HDR_UI_WHITE="$USER_HDR_UI_WHITE"; fi
+if [ -n "$USER_HDR_TONEMAP" ]; then export LARP_HDR_TONEMAP="$USER_HDR_TONEMAP"; fi
+# HDR=on: DXVK reports HDR outputs (GE-Proton detects them from Wine's Wayland driver itself).
+case "${USER_HDR,,}" in
+  on|1|true) export DXVK_HDR="${DXVK_HDR:-1}" ;;
+esac
 if [ "${DUALSENSE_ICONS:-1}" != "0" ]; then
   if [ -n "$USER_DUALSENSE_ICONS_PATH" ]; then
     if [ -d "$USER_DUALSENSE_ICONS_PATH" ]; then
@@ -699,12 +744,13 @@ else
 fi
 
 cd "$HERE"
-echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, proton=$(basename "$PROTON"), wave32=$VKD3D_FORCE_WAVE32, netns=$NETNS_MODE)" | tee -a "$LOG"
+echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, proton=$(basename "$PROTON"), wave32=$VKD3D_FORCE_WAVE32, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto})" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
 {
   echo "[launcher] proton=$PROTON"
   echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET"
   echo "[launcher] dxgi=$DXGI_SRC"
+  echo "[launcher] display=$WAYLAND_MODE hdr=${USER_HDR:-auto} peak=${USER_HDR_PEAK:-1000} paper_white=${USER_HDR_PAPER_WHITE:-203} tonemap=${USER_HDR_TONEMAP:-title} DXVK_HDR=${DXVK_HDR:-unset}"
   echo "[launcher] libvkd3d=${VKD3D_SRC:-none}"
   echo "[launcher] WINEDLLPATH=${WINEDLLPATH:-unset}"
 } >> "$LOG"

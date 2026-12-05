@@ -694,8 +694,10 @@ pub(crate) struct Plane {
     resources: *const This,
     _source: *const u8,
     _placement: *const u8,
-    _colour_space: u32,
-    _rest: [u32; 7],
+    /// `DXGI_COLOR_SPACE_TYPE` (`crate::hdr`).
+    colour_space: u32,
+    /// Flags and the rest, not read (logged once, for HDR's planes).
+    rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
 /// Submission tagged with the frame it belongs to `(count, lists, frame
@@ -978,9 +980,14 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
+    // SAFETY: the title passes `planes` plane descriptions.
+    let all: &[Plane] =
+        if planes == 0 || plane_parameters.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) } };
+    // The planes in the order they are laid: the picture first (`crate::hdr`
+    // under HDR output, where the title may give its interface first).
+    let order = plane_order(all);
+    if let Some(&first) = order.first()
+        && let plane = &all[first]
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
@@ -992,17 +999,22 @@ extern "system" fn present(
         if crate::capture::listed(frame) {
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
-        // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
-            // SAFETY: the title passes `planes` plane descriptions; each
-            // lists `count` resources.
-            .filter_map(|i| unsafe {
-                let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
+        // The planes after the first, each by its first resource, and the
+        // colour space of each shown.
+        let mut spaces = vec![plane.colour_space];
+        let over: Vec<_> = order[1..]
+            .iter()
+            // SAFETY: each plane lists `count` resources.
+            .filter_map(|&i| unsafe {
+                let plane = &all[i];
+                let copy = (plane.count > 0 && !plane.resources.is_null())
                     .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
+                    .flatten()?;
+                spaces.push(plane.colour_space);
+                Some(copy)
             })
             .collect();
+        crate::hdr::presented(&spaces);
         let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
@@ -1021,6 +1033,51 @@ extern "system" fn present(
     larp_tracy::frame_mark();
     S_OK
 }
+/// The order the planes are laid in: as the title gives them, but under
+/// HDR output with the first plane in an HDR colour space (ST 2084 or
+/// linear) first, where the title gives an SDR one (its interface) before
+/// it. Each new arrangement of planes is logged once (their colour spaces
+/// and the fields not read), for the planes of HDR mode are not all known.
+fn plane_order(all: &[Plane]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    if !crate::hdr::active() {
+        return order;
+    }
+    let hdr = |p: &Plane| matches!(p.colour_space, 1 | 12 | 13);
+    if let Some(at) = all.iter().position(hdr)
+        && at > 0
+        && !hdr(&all[0])
+    {
+        order.remove(at);
+        order.insert(0, at);
+    }
+    static SEEN: std::sync::Mutex<Vec<Vec<(u32, u32, [u32; 7])>>> = std::sync::Mutex::new(Vec::new());
+    let shape: Vec<_> = all.iter().map(|p| (p.count, p.colour_space, p.rest)).collect();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&shape) && seen.len() < 16 {
+        let formats: Vec<_> = all
+            .iter()
+            .map(|p| {
+                (p.count > 0 && !p.resources.is_null())
+                    // SAFETY: the plane lists `count` resources.
+                    .then(|| crate::resource::host_copy(unsafe { *p.resources }))
+                    .flatten()
+                    // SAFETY: a live resource.
+                    .map(|t| unsafe { t.texture.GetDesc() })
+                    .map(|d| (d.Width, d.Height, d.Format.0))
+            })
+            .collect();
+        tracing::info!(
+            planes = ?shape,
+            ?formats,
+            ?order,
+            "HDR: a present's planes (resources, colour space, the other fields) and the order they are laid in"
+        );
+        seen.push(shape);
+    }
+    order
+}
+
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
 #[cfg(feature = "diagnostics")]

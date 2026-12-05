@@ -19,7 +19,9 @@
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture, and the order under an HDR output mode, where `frame_end`
-//! gives the interface first (the layer reports no such mode).
+//! gives the interface first. Under HDR output the planes are drawn by
+//! `crate::hdr` instead, which lays a plane in an HDR colour space first;
+//! at the start screen the title presents one plane in HDR mode (PQ).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};

@@ -56,6 +56,16 @@ pub enum Target {
     /// in dB on top of the title's mix (`larp_loader::haptics`
     /// `ask_speaker_gain`).
     SpeakerGain,
+    /// HDR output (`larp_gpu::hdr`): 0 off, 1 on, 2 where the host's
+    /// display is in HDR mode. The title asks once, at its start.
+    HdrMode,
+    /// What tonemaps the HDR picture (`larp_gpu::hdr`): 0 the title's own,
+    /// 1 RenoDX's PsychoV over it (experimental).
+    HdrTonemapper,
+    /// The display's peak brightness under HDR output, in nits.
+    HdrPeak,
+    /// The brightness of SDR white (paper white) under HDR output, in nits.
+    HdrPaperWhite,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -79,6 +89,10 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::Language => Some("auto"),
             Target::SpeakerGain => Some("10 dB"),
+            Target::HdrMode => Some("auto"),
+            Target::HdrTonemapper => Some("title"),
+            Target::HdrPeak => Some("1000"),
+            Target::HdrPaperWhite => Some("203"),
         }
     }
 
@@ -96,7 +110,11 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::Language
-            | Target::SpeakerGain => false,
+            | Target::SpeakerGain
+            | Target::HdrMode
+            | Target::HdrTonemapper
+            | Target::HdrPeak
+            | Target::HdrPaperWhite => false,
         }
     }
 }
@@ -369,6 +387,52 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR output",
+        about: "The title renders HDR and the layer presents HDR10. Auto: where the display is in HDR mode (on Linux: Wine's Wayland driver, WAYLAND=1, with the compositor's HDR on).",
+        target: Target::HdrMode,
+        choices: &[c("off", 0.0), c("on", 1.0), c("auto", 2.0)],
+        when: When::Start("the title asks for HDR mode once, as its device starts"),
+        env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_tonemapper",
+        page: Page::Picture,
+        label: "HDR tonemapper",
+        about: "Under HDR output: the title's own tonemapper, told the peak brightness; or that and RenoDX's PsychoV mapping its picture to the peak (experimental: over the title's own tonemapping, not RenoDX's full retrofit).",
+        target: Target::HdrTonemapper,
+        choices: &[c("title", 0.0), c("psychov", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_TONEMAP"),
+    },
+    Setting {
+        key: "hdr_peak",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "Under HDR output: the display's peak brightness in nits, which the tonemapper aims for and the HDR10 metadata states.",
+        target: Target::HdrPeak,
+        choices: &[
+            c("400", 400.0), c("600", 600.0), c("800", 800.0), c("1000", 1000.0), c("1200", 1200.0),
+            c("1500", 1500.0), c("2000", 2000.0), c("4000", 4000.0), c("10000", 10000.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PEAK"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR paper white",
+        about: "Under HDR output: the brightness of SDR white in nits, the game's and the interface's (203 is BT.2408's reference white).",
+        target: Target::HdrPaperWhite,
+        choices: &[
+            c("80", 80.0), c("100", 100.0), c("150", 150.0), c("203", 203.0), c("250", 250.0), c("300", 300.0),
+            c("350", 350.0), c("400", 400.0), c("500", 500.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
     },
     Setting {
         key: "scaling_mode",
