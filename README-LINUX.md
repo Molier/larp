@@ -104,7 +104,7 @@ For AMD GPUs on Mesa RADV, apply the two patches in `patches/` to `vkd3d-proton`
 | `DSP_PASS_GAIN` (`LARP_DSP_PASS_GAIN`) | `5.0` | Phone-call DSP gain multiplier |
 | `DSP_PHONE` (`LARP_DSP_PHONE`) | `300,3400` | Telephone band-pass `low,high` Hz (`0` = dry voice) |
 | `WAYLAND` | `0` | Set `1` to use Wine's Wayland driver (`winewayland.drv`) instead of XWayland; needed for HDR on a Wayland desktop |
-| `HDR` (`LARP_HDR`) | `auto` | HDR output: `auto` turns on when a host output reports HDR10 (Wayland driver + compositor HDR on), `on` forces it (also sets `DXVK_HDR=1`), `off` keeps SDR |
+| `HDR` (`LARP_HDR`) | `auto` | HDR output: `auto` turns on when a host output reports HDR10 (Wayland driver + compositor HDR on), `on` forces it, `off` keeps SDR. `on`, and `auto` with `WAYLAND=1`, also set `DXVK_HDR=1`, without which DXVK reports no output as HDR |
 | `HDR_PEAK` (`LARP_HDR_PEAK`) | `1000` | Display peak brightness in nits (swap chain metadata and the tonemapper's target) |
 | `HDR_PAPER_WHITE` (`LARP_HDR_PAPER_WHITE`) | `203` | Game brightness: nits of SDR white / BT.2408 reference white |
 | `HDR_UI_WHITE` (`LARP_HDR_UI_WHITE`) | paper white | Brightness of SDR interface planes and the layer's own panels |
@@ -131,28 +131,38 @@ The title has native HDR (`XDisplayTryEnableHdrMode`); the layer used to answer
   It blends SDR planes over the picture in gamma 2.2 at UI white, then encodes PQ.
   Frame generation's presents use the same pass. The layer's own panels are
   written as PQ.
-- If the swap chain refuses HDR10, the same pass tonemaps to SDR, so a title that
-  was told HDR is never shown with the wrong encoding.
+- If the swap chain refuses HDR10 (`HDR=on` on X11, or a window on an SDR monitor
+  while another one is in HDR mode), the same pass writes SDR: the picture's
+  highlights are rolled off to SDR white and the interface keeps its own white
+  (`HDR_UI_WHITE` only applies to HDR10), so a title that was told HDR is not shown
+  with the wrong encoding. Saved frames (captures) of an HDR10 picture are 8-bit
+  conversions of the finished frame with the same roll-off, interface included, so
+  its white is saved a little below white.
+- If the pass itself cannot be made (the driver refuses its pipeline; the log says
+  so), the title's planes are drawn undecoded so that there is a picture at all: its
+  brightness and the interface's colours are then wrong. Set `HDR=off`.
 
 The settings menu (F10, Picture page) and `settings.ini` have **HDR output**
 (auto/on/off, at the next start), **HDR tonemapper** (title/psychov), **HDR peak
 brightness** and **HDR paper white**. The last three apply live: the pass and the HDR10
 metadata change at the next frame. The peak the title tonemaps for is written into its
 own settings block (`hdrPeakBrightness` at 0x484 with `hdrPeakBrightnessManuallyChanged`
-at 0x480, checked against the expected values at the title's first apply) through its
+at 0x480, checked against the expected values before anything is written) through its
 settings manager. An `HDR_*` launcher variable fixes its option, and the menu then shows
 it as "environment".
 
-On KDE Plasma (Wayland) with HDR enabled in Display Settings, add `WAYLAND=1` to
-`run.conf`. GE-Proton 10+ detects HDR outputs from the Wayland driver itself; with
-other Proton builds use `HDR=on`. PsychoV is vendored unchanged from RenoDX
+On KDE Plasma (Wayland) with HDR enabled in Display Settings, start the launcher with
+`WAYLAND=1` in its environment (`WAYLAND=1 ./launch-linux.sh`). The launcher then turns
+Wine's X11 driver off and sets `DXVK_HDR=1` (unless `HDR=off`), which `HDR=auto` needs to
+find the display: seen on proton-cachyos 11, where DXVK reports no HDR output without it. PsychoV is vendored unchanged from RenoDX
 (MIT, `crates/larp-gpu/src/hdr/renodx/LICENSE`).
 
 > **PsychoV is experimental.** This is not a full RenoDX-style retrofit. RenoDX
 > replaces a game's own tonemapper so that PsychoV gets the untonemapped scene.
 > Here PsychoV runs after the title has already tonemapped its picture for the
-> peak, so it acts as a second curve over the title's. Highlights end up a
-> little more compressed, and colours shift. Telling the title 10,000 nits
-> instead blew highlights out. The full retrofit (replacing the title's
+> peak, so it acts as a second curve over the title's. Highlights end up much
+> dimmer: with the default peak and paper white a 1,000-nit highlight is shown
+> at about 540 nits and white at about 184. Colours shift too. Telling the
+> title 10,000 nits instead blew highlights out. The full retrofit (replacing the title's
 > tonemap shader through the layer's shader replacement) is not done yet.
 > Until then, `title` is the recommended tonemapper.

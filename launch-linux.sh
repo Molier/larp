@@ -24,7 +24,8 @@ Optional environment variables:
   WAYLAND=1|0                          Use Wine's Wayland driver instead of XWayland (default: 0;
                                        needed for HDR on a Wayland desktop)
   HDR=auto|on|off                      HDR output (default: auto, on when the display reports HDR:
-                                       WAYLAND=1 with the compositor's HDR on; on also sets DXVK_HDR=1)
+                                       WAYLAND=1 with the compositor's HDR on; on, and auto with
+                                       WAYLAND=1, also set DXVK_HDR=1)
   HDR_PEAK=1000                        Display peak brightness in nits
   HDR_PAPER_WHITE=203                  Paper white (game brightness) in nits
   HDR_UI_WHITE=<paper white>           Interface brightness in nits
@@ -624,8 +625,10 @@ export VKD3D_CONFIG="${VKD3D_CONFIG:-dxr11,no_descriptor_heap}"
 # Harmless on NVIDIA GPUs (already max=32). Set VKD3D_FORCE_WAVE32=0 to disable.
 export VKD3D_FORCE_WAVE32="${VKD3D_FORCE_WAVE32:-1}"
 
-# Wine's Wayland driver (WAYLAND=1), as GE-Proton's PROTON_ENABLE_WAYLAND sets it up: a native
-# Wayland window, which HDR output on a Wayland desktop needs (XWayland windows are SDR).
+# Wine's Wayland driver (WAYLAND=1), as Proton's own script sets it up for PROTON_ENABLE_WAYLAND:
+# a native Wayland window, which HDR output on a Wayland desktop needs (XWayland windows are
+# SDR). The X11 driver is turned off, which every build obeys; WINE_GRAPHICS_DRIVER is only
+# read by some (GE-Proton), and with it alone the others stay on X11.
 WAYLAND_MODE="x11"
 if [ "${WAYLAND:-0}" = "1" ]; then
   if [ -z "${WAYLAND_DISPLAY:-}" ]; then
@@ -635,7 +638,8 @@ if [ "${WAYLAND:-0}" = "1" ]; then
   else
     WAYLAND_MODE="wayland"
     export WINE_GRAPHICS_DRIVER=wayland
-    export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;winewayland.drv=b"
+    export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;winex11.drv=d;winewayland.drv=b"
+    export WINE_USE_EGL=1
     export WINE_DISABLE_FULLSCREEN_HACK=1
     # GE-Proton's layer that lets Wine give the driver the HDR swapchain's colour space.
     HDR_LAYER_DIR="$PROTON_LIB/share/hdr-colorspace/explicit_layer.d"
@@ -697,9 +701,13 @@ if [ -n "$USER_HDR_PEAK" ]; then export LARP_HDR_PEAK="$USER_HDR_PEAK"; fi
 if [ -n "$USER_HDR_PAPER_WHITE" ]; then export LARP_HDR_PAPER_WHITE="$USER_HDR_PAPER_WHITE"; fi
 if [ -n "$USER_HDR_UI_WHITE" ]; then export LARP_HDR_UI_WHITE="$USER_HDR_UI_WHITE"; fi
 if [ -n "$USER_HDR_TONEMAP" ]; then export LARP_HDR_TONEMAP="$USER_HDR_TONEMAP"; fi
-# HDR=on: DXVK reports HDR outputs (GE-Proton detects them from Wine's Wayland driver itself).
+# DXVK reports an HDR display as one only with DXVK_HDR=1, and HDR=auto goes by what it
+# reports: set for HDR=on, and for auto on Wine's Wayland driver. Not for auto on X11, where
+# the window cannot present HDR and the title would be told HDR for nothing.
 case "${USER_HDR,,}" in
   on|1|true) export DXVK_HDR="${DXVK_HDR:-1}" ;;
+  off|0|false) ;;
+  *) if [ "$WAYLAND_MODE" = "wayland" ]; then export DXVK_HDR="${DXVK_HDR:-1}"; fi ;;
 esac
 if [ "${DUALSENSE_ICONS:-1}" != "0" ]; then
   if [ -n "$USER_DUALSENSE_ICONS_PATH" ]; then
