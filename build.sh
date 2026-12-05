@@ -384,7 +384,8 @@ SHADER_OUT="$HERE/target/shader-replace"
 
 # A DXC that an earlier run downloaded serves like an installed one, unless
 # precompiled shaders were asked for.
-if [ -z "${DXC:-}" ] && [ -z "${SHADER_REPLACE_DIR:-}" ] && ! command -v dxc >/dev/null 2>&1 && dxc_ready; then
+if [ -z "${DXC:-}" ] && [ -z "${SHADER_REPLACE_DIR:-}" ] && ! command -v dxc >/dev/null 2>&1 && dxc_ready \
+  && "$DXC_DIR/bin/dxc" --version >/dev/null 2>&1; then
   DXC="$DXC_DIR/bin/dxc"
   export DXC
 fi
@@ -442,6 +443,22 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
     echo "error: dxc is not installed, could not be downloaded, and no precompiled shader-replace directory was found." >&2
     echo "Set DXC=/path/to/dxc, SHADER_REPLACE_DIR=/path/to/shader-replace, or allow automatic fetch with DXC_FETCH=1." >&2
     exit 1
+  fi
+fi
+
+# The HDR present pass (crates/larp-gpu/src/hdr) has no precompiled form: it is compiled from
+# its source at every build, and without dxc larp.exe is built with no HDR output. Precompiled
+# replacement shaders therefore do not spare the compiler: use the one an earlier run
+# downloaded, or download it, unless DXC_FETCH=0. Only one that runs here is named to the
+# build (a compiler named in DXC fails the build if it does not work); without one the build
+# goes on as it did before there was an HDR pass.
+if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
+  if { dxc_ready || fetch_dxc; } && "$DXC_DIR/bin/dxc" --version >/dev/null 2>&1; then
+    DXC="$DXC_DIR/bin/dxc"
+    export DXC
+    echo "Using DXC for the HDR present pass: $DXC" >&2
+  else
+    echo "warning: no working dxc (DXC_FETCH=0, the download failed, or $DXC_DIR/bin/dxc does not run here): building without HDR output. Set DXC=/path/to/dxc to build it." >&2
   fi
 fi
 

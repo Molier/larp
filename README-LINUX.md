@@ -23,10 +23,12 @@ Requirements:
   [`xwin`](https://github.com/Jake-Shadle/xwin) into `./deps/msvc`. That needs you to
   accept the [Microsoft Software License Terms](https://go.microsoft.com/fwlink/?LinkId=2086102),
   so it only happens when you run `XWIN_ACCEPT_LICENSE=1 ./build.sh`.
-- `dxc` (DirectX Shader Compiler) or precompiled `shader-replace/` assets. If no
-  `dxc` is found and no precompiled assets exist, `build.sh` downloads DXC 1.10.2611
-  into `./deps/dxc` on the first build and uses it from then on. Set `DXC=/path/to/dxc`,
-  `SHADER_REPLACE_DIR=/path/to/shader-replace`, or `DXC_FETCH=0` to override.
+- `dxc` (DirectX Shader Compiler). If none is found, `build.sh` downloads DXC 1.10.2611
+  into `./deps/dxc` on the first build and uses it from then on. Set `DXC=/path/to/dxc`
+  to name one, or `DXC_FETCH=0` to download nothing. Precompiled `shader-replace/` assets
+  (`SHADER_REPLACE_DIR=/path/to/shader-replace`) stand in for the replacement shaders
+  only: the HDR present pass has no precompiled form, so a build without `dxc` has no
+  HDR output (it says so, at build time and in the F10 menu).
 - Optional: a native x64 `d3dcompiler_47.dll` for host ray tracing under Wine, in `bin/`
   or `./deps/`. `D3DCOMPILER_ACCEPT_LICENSE=1 ./build.sh` extracts it from the official
   `Microsoft.Windows.SDK.CPP` NuGet package into `./deps/d3dcompiler_47.dll`
