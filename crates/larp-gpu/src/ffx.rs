@@ -54,10 +54,13 @@ pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 #[allow(dead_code)]
 pub const CONFIGURE_GLOBALDEBUG1: u64 = 1;
 /// `FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG` (`ffx_api.h`): the current
-/// way to register a message callback, with an effect id (0: every
-/// effect) alongside the message pointer and the level. `ffxConfigure`
-/// with no context (`None`/null below) sets it globally.
+/// way to register a message callback, with an effect id (which effect
+/// library; the loader refuses 0) alongside the message pointer and the
+/// level. `ffxConfigure` with no context sets it in that library.
 pub const CONFIGURE_GLOBALDEBUG: u64 = 7;
+/// `FFX_API_EFFECT_ID_UPSCALE`, `FFX_API_EFFECT_ID_FRAMEGENERATION`.
+pub const EFFECT_UPSCALE: u64 = 0x0001_0000;
+pub const EFFECT_FRAMEGENERATION: u64 = 0x0002_0000;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
@@ -264,8 +267,8 @@ struct ConfigureGlobalDebug1 {
 #[repr(C)]
 struct ConfigureGlobalDebug {
     header: Header,
-    /// `FfxApiEffectId`: 0 for every effect (upscaling, frame generation,
-    /// ...), rather than naming one.
+    /// `FfxApiEffectId`: the effect library the callback is set in (the
+    /// loader refuses 0).
     effect_id: u64,
     message: Message,
     level: u32,
@@ -444,22 +447,30 @@ fn load() -> Result<String, String> {
     // (the deprecated, no-effect-id struct), which this loader's
     // `ffxConfigure` does not dispatch: it answered
     // `FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE` (result=2), so no runtime
-    // message text was ever logged. `CONFIGURE_GLOBALDEBUG` (id 7, with
-    // an `effect_id` of 0 for every effect) is the one this loader
-    // (frame generation 4.0.1) answers.
-    let debug = ConfigureGlobalDebug {
-        header: Header::new(CONFIGURE_GLOBALDEBUG),
-        effect_id: 0,
-        message: debug_message,
-        level: DEBUG_LEVEL_WARNINGS,
-    };
-    // SAFETY: a description that lives until the call returns; no
-    // context (`None`/null operates on the runtime's global state,
-    // `ffx_api.h`'s "If context is null, configure operates on any
-    // global state").
-    let result = unsafe { (api.configure)(std::ptr::null_mut(), &debug.header) };
-    if result != OK {
-        tracing::warn!(result, "FidelityFX: the runtime's debug message callback could not be set");
+    // message text was ever logged. `CONFIGURE_GLOBALDEBUG` (id 7) is
+    // the one this loader dispatches.
+    //
+    // The loader routes a context-less configuration by the effect id in
+    // it (`ffxConfigure` of amd_fidelityfx_loader_dx12.dll: `effectId &
+    // 0xff0000` must name an effect library, 0x1_0000..0x6_0000, else it
+    // answers 2, UNKNOWN_DESCTYPE): an effect id of 0 ("every effect")
+    // is refused, so the callback is set in each effect library we use,
+    // one call each. Each library keeps its own callback.
+    for effect_id in [EFFECT_UPSCALE, EFFECT_FRAMEGENERATION] {
+        let debug = ConfigureGlobalDebug {
+            header: Header::new(CONFIGURE_GLOBALDEBUG),
+            effect_id,
+            message: debug_message,
+            level: DEBUG_LEVEL_WARNINGS,
+        };
+        // SAFETY: a description that lives until the call returns; no
+        // context (null operates on the effect library's global state).
+        let result = unsafe { (api.configure)(std::ptr::null_mut(), &debug.header) };
+        if result == OK {
+            tracing::info!(effect_id = format_args!("{effect_id:#x}"), "FidelityFX: the runtime's debug message callback set");
+        } else {
+            tracing::warn!(result, effect_id = format_args!("{effect_id:#x}"), "FidelityFX: the runtime's debug message callback could not be set");
+        }
     }
     let _ = API.set(api);
     let names = |kind| {

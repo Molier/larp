@@ -294,6 +294,22 @@ impl Context {
             max_render: render,
             format: ffx::surface_format(real_format),
         };
+        // Every field of every description in the chain, as the runtime
+        // receives it.
+        tracing::info!(
+            "FSR frame generation: creating: {:#x}{{flags {:#x}, display {}x{}, max_render {}x{}, backBufferFormat {}}} -> {:#x}{{version {:#x}}} -> {:#x}{{device {:p}}} -> null",
+            desc.header.kind,
+            desc.flags,
+            desc.display[0],
+            desc.display[1],
+            desc.max_render[0],
+            desc.max_render[1],
+            desc.format,
+            version.header.kind,
+            version.version,
+            backend.header.kind,
+            backend.device,
+        );
         let mut handle: ffx::Context = std::ptr::null_mut();
         // SAFETY: a chain of descriptions that live until the call returns;
         // no allocation callbacks.
