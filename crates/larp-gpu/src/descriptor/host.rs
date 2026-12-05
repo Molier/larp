@@ -236,7 +236,14 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
+        // Every host gets [`PORTABLE_VIEWS`]: the replacement shaders (`shaders/replace`) have this
+        // heap's slots built in (the null slot 999,999 that ends the heap, the null slot 606,782
+        // that ends the title's slots and the heap view at 606,783 after it, `title_end`). With
+        // [`UNCAPPED_VIEWS`] on AMD those slots held other views: the lighting and the ray-traced
+        // shadows read garbage and the picture came out black (AMD RDNA3). `LARP_VIEW_HEAP=uncapped`
+        // keeps the larger heap where the card takes it.
+        let uncapped = std::env::var("LARP_VIEW_HEAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
+        let views = if uncapped && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS

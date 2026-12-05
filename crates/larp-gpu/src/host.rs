@@ -1466,7 +1466,17 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // The widest wave the card runs, unless `LARP_HOST_MAX_WAVE` (32 or 64, a width the
+            // card supports) picks another: 32 on a card of 32 and 64 (AMD RDNA) translates with
+            // the forms tested on NVIDIA. (A black picture on AMD was the view
+            // heap's size, `descriptor::host::probe_view_limit`, not this.)
+            let max = std::env::var("LARP_HOST_MAX_WAVE")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| n >= o1.WaveLaneCountMin && n <= o1.WaveLaneCountMax && n.is_power_of_two())
+                .unwrap_or(o1.WaveLaneCountMax);
+            tracing::info!(lanes = max, "host device: shaders translated for waves of this many lanes");
+            larp_shader::emit::set_host_max_wave(max);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
