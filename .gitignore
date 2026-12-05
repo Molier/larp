@@ -1,3 +1,16 @@
 /target
 **/*.rs.bk
-
+target/
+prefix/
+cache/
+data/
+logs/
+game-dir.txt
+options.ini
+vkd3d-proton/
+bin/
+fsr4/
+deps/
+shader-replace/
+*.log
+.DS_Store

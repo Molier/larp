@@ -1,0 +1,22 @@
+diff --git a/dxil_converter.cpp b/dxil_converter.cpp
+index 9ef03a6..728e8a6 100644
+--- a/dxil_converter.cpp
++++ b/dxil_converter.cpp
+@@ -3608,11 +3608,15 @@ bool Converter::Impl::emit_global_heaps()
+ 			}
+ 
+ 			if (annotation->resource_kind == DXIL::ResourceKind::StructuredBuffer ||
+-			    annotation->resource_kind == DXIL::ResourceKind::RawBuffer)
++			    annotation->resource_kind == DXIL::ResourceKind::RawBuffer ||
++			    (shader_analysis.require_uav_thread_group_coherence &&
++			     annotation->resource_kind == DXIL::ResourceKind::TypedBuffer))
+ 			{
+ 				// In case there is aliasing through different declarations,
+ 				// we cannot emit NonWritable or NonReadable safely. Assume full read-write.
+-				// Be a bit careful with typed resources since it's not always supported with read-write + typed.
++				// Typed buffers accessed across workgroup barriers via separate read/write
++				// ResourceDescriptorHeap[] handles also need NonWritable omitted so NIR
++				// does not mark the reads ACCESS_CAN_REORDER across the barrier.
+ 				annotation->tracking.has_read = true;
+ 				annotation->tracking.has_written = true;
+ 			}

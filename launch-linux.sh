@@ -1,0 +1,654 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN="$HERE/bin"
+
+usage() {
+  cat <<'EOF' >&2
+Usage:
+  GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
+  ./launch-linux.sh --game-dir "/path/to/GTA6-Xbox-v1.0.2.1"
+
+Or write the game directory path into game-dir.txt next to this script.
+
+Optional environment variables:
+  PROTON=/path/to/Proton               Override Proton directory (auto-detected by default)
+  CONSOLE=series-x|series-s            Target console profile (default: series-x)
+  FRAME_RATE=30|40|60                  Override options.ini frame_rate cap
+  STREAM_BUDGET=default|<MB>           Override options.ini stream_budget
+  INTRO=1                              Play intro instead of -skipToIIS
+  VKD3D_FORCE_WAVE32=1|0               Force Wave32 on AMD RADV (default: 1)
+  VKD3D_CONFIG=...                     Default: dxr11,no_descriptor_heap
+  LARP_NO_NETNS=1                      Disable unshare -rn network namespace isolation
+  SDL_JOYSTICK_DISABLE_UDEV=1|0        Watch /dev/input so hotplugged pads work inside unshare -rn (default: 1)
+  WINEDEBUG=...                        Wine debug channels (default: fixme-all)
+  SONY_PAD=0                           Disable native DualSense/DS4 direct HID (use SDL/XInput)
+  DUALSENSE_RUMBLE=0                   Disable motor rumble (pure 4-ch USB audio haptics)
+  HAPTICS_GAIN_DB=8.0                  USB actuator audio haptics gain in dB (default: 8.0)
+  DUALSENSE_ICONS=0                    Keep Xbox prompts even if data/dualsense-icons/ exists
+  DUALSENSE_ICONS_PATH=/path/to/icons  Custom folder with platform.ttpf + platform_ps5.input_icons.gfx
+  PHONE_PHOTO_BACK=0                   Disable 960x536 phone-camera GPU->CPU copy-back
+  DSP_PASS=4|0                         Phone-call audio DSP fix mode (default: 4; 0 disables)
+  DSP_PASS_GAIN=5.0                    Phone-call audio DSP gain multiplier (default: 5.0)
+  DSP_PASS_MAX_IR=65536                Max impulse-response length in floats for DSP_PASS=4
+  DSP_PHONE=300,3400|0                 Phone speaker band-pass in Hz, or 0 for dry voice
+  DSP_LOG=1                            Log audio DSP stream activations and phone block peaks
+  LARP_EXE=/path/to/larp.exe           Override larp.exe path
+  MESA_VK_DEVICE_SELECT=...            Optional Vulkan GPU selector (e.g. 1002:7550!)
+  DXVK_FILTER_DEVICE_NAME=...          Optional DXGI GPU name filter
+  VKD3D_FILTER_DEVICE_NAME=...         Optional vkd3d-proton GPU name filter
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --game-dir)
+      [ $# -ge 2 ] || { echo "error: --game-dir requires a path" >&2; exit 1; }
+      GAME_DIR="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+if [ -z "${GAME_DIR:-}" ] && [ -f "$HERE/game-dir.txt" ]; then
+  GAME_DIR="$(awk 'NF { sub(/\r$/, ""); print; exit }' "$HERE/game-dir.txt")"
+fi
+
+if [ -z "${GAME_DIR:-}" ] || [ ! -f "$GAME_DIR/game_scarlett_master.exe" ]; then
+  echo "error: game_scarlett_master.exe not found (GAME_DIR='${GAME_DIR:-}')" >&2
+  usage
+  exit 1
+fi
+GAME_DIR="$(cd "$GAME_DIR" && pwd)"
+
+EXE_PATH="${LARP_EXE:-}"
+if [ -z "$EXE_PATH" ]; then
+  if [ -f "$BIN/larp.exe" ]; then
+    EXE_PATH="$BIN/larp.exe"
+  elif [ -f "$HERE/target/x86_64-pc-windows-msvc/release/larp.exe" ]; then
+    EXE_PATH="$HERE/target/x86_64-pc-windows-msvc/release/larp.exe"
+  fi
+fi
+if [ -z "$EXE_PATH" ] || [ ! -f "$EXE_PATH" ]; then
+  echo "error: larp.exe not found (checked $BIN/larp.exe and target/x86_64-pc-windows-msvc/release/larp.exe; run ./build.sh or set LARP_EXE=...)" >&2
+  exit 1
+fi
+EXE_PATH="$(cd "$(dirname "$EXE_PATH")" && pwd)/$(basename "$EXE_PATH")"
+
+HAS_PATCHED_VKD3D=0
+if [ -f "$HERE/vkd3d-proton/d3d12.dll" ] && [ -f "$HERE/vkd3d-proton/d3d12core.dll" ]; then
+  HAS_PATCHED_VKD3D=1
+elif [ -f "$HERE/vkd3d-proton/d3d12.dll" ] || [ -f "$HERE/vkd3d-proton/d3d12core.dll" ]; then
+  echo "error: incomplete $HERE/vkd3d-proton/ directory (need both d3d12.dll and d3d12core.dll)" >&2
+  exit 1
+else
+  echo "warning: $HERE/vkd3d-proton/{d3d12,d3d12core}.dll not present; using Proton's stock vkd3d-proton (AMD RADV users should apply patches/vkd3d-proton-wave32.patch + patches/dxil-spirv-typed-uav-coherence.patch)" >&2
+fi
+
+for vc_dll in msvcp140.dll vcruntime140.dll; do
+  if [ ! -f "$BIN/$vc_dll" ]; then
+    echo "warning: $BIN/$vc_dll not found (base larp extraction may be incomplete; falling back to Wine builtin)" >&2
+  fi
+done
+
+# Parse options.ini (matches bin/launch.ps1: key = value, ';' or '#' starts a comment).
+# If frame_rate is commented out / omitted in options.ini, LARP_FRAME_RATE is left unset so
+# changes in the in-game F10 menu (data/<title>/settings.ini) persist.
+OPT_FRAME_RATE=""
+OPT_STREAM_BUDGET="default"
+SAW_FRAME_RATE=0
+OPTIONS_INI="$HERE/options.ini"
+if [ -f "$OPTIONS_INI" ]; then
+  ini_lineno=0
+  while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+    ini_lineno=$((ini_lineno + 1))
+    line="${raw_line%$'\r'}"
+    [ "$ini_lineno" -eq 1 ] && line="${line#$'\xef\xbb\xbf'}"
+    line="${line%%[;#]*}"
+    # Trim leading & trailing whitespace
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -z "$line" ] && continue
+    if [[ "$line" != *=* ]]; then
+      echo "error: $OPTIONS_INI:$ini_lineno: not an option: $raw_line" >&2
+      exit 1
+    fi
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    key="${key,,}"
+    val="${val,,}"
+    case "$key" in
+      frame_rate)
+        OPT_FRAME_RATE="$val"
+        SAW_FRAME_RATE=1
+        ;;
+      stream_budget)
+        OPT_STREAM_BUDGET="$val"
+        ;;
+      *)
+        echo "error: $OPTIONS_INI:$ini_lineno: unknown option '$key': $raw_line" >&2
+        exit 1
+        ;;
+    esac
+  done < "$OPTIONS_INI"
+fi
+
+# Validate options.ini values before applying shell overrides
+if [ "$SAW_FRAME_RATE" -eq 1 ]; then
+  case "$OPT_FRAME_RATE" in
+    30|40|60) ;;
+    *)
+      echo "error: $OPTIONS_INI: frame_rate must be 30, 40 or 60 (got '$OPT_FRAME_RATE')" >&2
+      exit 1
+      ;;
+  esac
+fi
+if ! [[ "$OPT_STREAM_BUDGET" =~ ^(default|[1-9][0-9]{0,6})$ ]]; then
+  echo "error: $OPTIONS_INI: stream_budget must be 'default' or a number of MB like 2000 (got '$OPT_STREAM_BUDGET')" >&2
+  exit 1
+fi
+
+# Allow explicit shell overrides (saved before LARP_* cleanup below)
+if [ -n "${FRAME_RATE:-}" ] || [ -n "${LARP_FRAME_RATE:-}" ]; then
+  FR_SRC="FRAME_RATE"
+  if [ -n "${FRAME_RATE:-}" ]; then
+    OPT_FRAME_RATE="${FRAME_RATE,,}"
+  else
+    FR_SRC="LARP_FRAME_RATE"
+    OPT_FRAME_RATE="${LARP_FRAME_RATE,,}"
+  fi
+  case "$OPT_FRAME_RATE" in
+    30|40|60) ;;
+    *)
+      echo "error: $FR_SRC must be 30, 40 or 60 (got '$OPT_FRAME_RATE')" >&2
+      exit 1
+      ;;
+  esac
+fi
+if [ -n "${STREAM_BUDGET:-}" ]; then
+  OPT_STREAM_BUDGET="${STREAM_BUDGET,,}"
+  if ! [[ "$OPT_STREAM_BUDGET" =~ ^(default|[1-9][0-9]{0,6})$ ]]; then
+    echo "error: STREAM_BUDGET must be 'default' or a number of MB like 2000 (got '$OPT_STREAM_BUDGET')" >&2
+    exit 1
+  fi
+fi
+
+win_path() { printf 'Z:%s' "${1//\//\\}"; }
+
+# Verify a file is a 64-bit Windows PE (COFF machine 0x8664)
+is_pe64() {
+  local f="$1" mz off machine
+  [ -f "$f" ] || return 1
+  mz="$(od -An -tx2 -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [ "$mz" = "5a4d" ] || return 1
+  off="$(od -An -tu4 -j60 -N4 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [[ "$off" =~ ^[0-9]+$ ]] || return 1
+  machine="$(od -An -tx2 -j$((off + 4)) -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [ "$machine" = "8664" ]
+}
+
+# Atomically install a file if missing, a symlink, or different in content.
+# Never writes through an existing destination symlink or hardlink.
+install_if_changed() {
+  local src="$1" dst="$2" required="${3:-0}" tmp
+  if [ ! -f "$src" ]; then
+    if [ "$required" = "1" ]; then
+      echo "error: required file missing: $src" >&2
+      return 1
+    fi
+    return 0
+  fi
+  if [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+  if install -m 0644 "$src" "$tmp" && mv -fT "$tmp" "$dst"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  echo "error: failed to install $src -> $dst" >&2
+  return 1
+}
+
+proton_has_wine() {
+  local dir="$1"
+  if [ -x "$dir/files/bin/wine" ] && [ -x "$dir/files/bin/wineserver" ]; then
+    return 0
+  fi
+  if [ -x "$dir/bin/wine" ] && [ -x "$dir/bin/wineserver" ]; then
+    return 0
+  fi
+  return 1
+}
+
+find_proton() {
+  if [ -n "${PROTON:-}" ]; then
+    printf '%s\n' "$PROTON"
+    return 0
+  fi
+
+  local roots=(
+    "/usr/share/steam/compatibilitytools.d"
+    "${HOME}/.steam/root/compatibilitytools.d"
+    "${HOME}/.steam/steam/compatibilitytools.d"
+    "${HOME}/.local/share/Steam/compatibilitytools.d"
+    "${HOME}/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d"
+    "${HOME}/.steam/root/steamapps/common"
+    "${HOME}/.steam/steam/steamapps/common"
+    "${HOME}/.local/share/Steam/steamapps/common"
+    "${HOME}/.var/app/com.valvesoftware.Steam/data/Steam/steamapps/common"
+  )
+
+  local root cand best
+
+  pick_exact() {
+    local name="$1"
+    for root in "${roots[@]}"; do
+      [ -d "$root" ] || continue
+      if proton_has_wine "$root/$name"; then
+        printf '%s\n' "$root/$name"
+        return 0
+      fi
+    done
+    return 1
+  }
+
+  # Match "$root"/"$prefix"* without word-splitting and pick the newest version basename across all roots.
+  pick_newest_prefix() {
+    local prefix="$1" digits_only="${2:-0}"
+    local matches=()
+    shopt -s nullglob
+    for root in "${roots[@]}"; do
+      [ -d "$root" ] || continue
+      if [ "$digits_only" = "1" ]; then
+        for cand in "$root"/"$prefix"[0-9]*; do
+          if proton_has_wine "$cand"; then
+            matches+=("$(basename "$cand")"$'\t'"$cand")
+          fi
+        done
+      else
+        for cand in "$root"/"$prefix"*; do
+          if proton_has_wine "$cand"; then
+            matches+=("$(basename "$cand")"$'\t'"$cand")
+          fi
+        done
+      fi
+    done
+    shopt -u nullglob
+    if [ ${#matches[@]} -gt 0 ]; then
+      best="$(printf '%s\n' "${matches[@]}" | sort -t $'\t' -k1,1rV | head -n 1 | cut -f2-)"
+      if [ -n "$best" ]; then
+        printf '%s\n' "$best"
+        return 0
+      fi
+    fi
+    return 1
+  }
+
+  pick_exact "proton-cachyos-native" && return 0
+  pick_exact "proton-cachyos" && return 0
+  pick_newest_prefix "GE-Proton" && return 0
+  pick_exact "Proton - Experimental" && return 0
+  pick_newest_prefix "Proton " 1 && return 0
+  pick_newest_prefix "Proton" && return 0
+  return 1
+}
+
+PROTON="$(find_proton || true)"
+PROTON="${PROTON%/}"
+if [ -z "$PROTON" ]; then
+  echo "error: could not auto-detect Proton. Set PROTON=/path/to/Proton and retry." >&2
+  exit 1
+fi
+if [ ! -d "$PROTON" ]; then
+  echo "error: PROTON='$PROTON' does not exist or is not a directory" >&2
+  exit 1
+fi
+PROTON="$(cd "$PROTON" && pwd)"
+
+if [ -x "$PROTON/files/bin/wine" ]; then
+  WINE="$PROTON/files/bin/wine"
+  WINESERVER_BIN="$PROTON/files/bin/wineserver"
+  PROTON_LIB="$PROTON/files"
+elif [ -x "$PROTON/bin/wine" ]; then
+  WINE="$PROTON/bin/wine"
+  WINESERVER_BIN="$PROTON/bin/wineserver"
+  PROTON_LIB="$PROTON"
+else
+  echo "error: PROTON='$PROTON' does not contain an executable files/bin/wine or bin/wine" >&2
+  exit 1
+fi
+
+if [ ! -x "$WINESERVER_BIN" ]; then
+  echo "error: wineserver not found or not executable at $WINESERVER_BIN" >&2
+  exit 1
+fi
+
+mkdir -p "$HERE/cache/mesa" "$HERE/data" "$HERE/logs" "$HERE/prefix"
+
+CONSOLE="${CONSOLE:-series-x}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+if [ -f "$HERE/logs/play.log" ] && [ ! -L "$HERE/logs/play.log" ]; then
+  mv "$HERE/logs/play.log" "$HERE/logs/play-prev-$STAMP.log"
+fi
+LOG="$HERE/logs/play-$STAMP.log"
+if [ -e "$LOG" ]; then
+  LOG="$(mktemp "$HERE/logs/play-$STAMP.XXXXXX.log")"
+else
+  : > "$LOG"
+fi
+ln -sfn "$(basename "$LOG")" "$HERE/logs/play.log"
+
+# Wine / Proton runtime (set WINEDLLPATH before wineboot; leave LD_LIBRARY_PATH untouched)
+export WINEPREFIX="$HERE/prefix"
+export WINESERVER="$WINESERVER_BIN"
+export WINEDEBUG="${WINEDEBUG:-fixme-all}"
+export WINEFSYNC="${WINEFSYNC:-1}"
+export GLIBC_TUNABLES="glibc.pthread.rseq=0"
+export WINEDLLOVERRIDES="d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3dcompiler_47=n,b;mmdevapi=b;winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+export DISABLE_LSFGVK=1
+
+DLLPATHS=()
+for d in lib/vkd3d lib64/vkd3d lib/wine lib64/wine; do
+  [ -d "$PROTON_LIB/$d" ] && DLLPATHS+=("$PROTON_LIB/$d")
+done
+if [ ${#DLLPATHS[@]} -gt 0 ]; then
+  export WINEDLLPATH="$(IFS=:; printf '%s' "${DLLPATHS[*]}")${WINEDLLPATH:+:$WINEDLLPATH}"
+fi
+
+# Serialize prefix initialization & DLL syncing so concurrent launches cannot race
+LOCK_FD=""
+if command -v flock >/dev/null 2>&1; then
+  exec {LOCK_FD}>"$WINEPREFIX/.larp-setup.lock"
+  flock "$LOCK_FD"
+fi
+
+SYS32="$WINEPREFIX/drive_c/windows/system32"
+RUNNER_STAMP="$WINEPREFIX/.larp-proton-runner"
+MANAGED_VKD3D_FILE="$WINEPREFIX/.larp-managed-vkd3d"
+PROTON_REAL="$(readlink -f "$PROTON" 2>/dev/null || printf '%s' "$PROTON")"
+PROTON_VER="$(head -n 1 "$PROTON/version" 2>/dev/null || true)"
+PROTON_ID="${PROTON_REAL}|${PROTON_VER}"
+PREV_RUNNER="$(cat "$RUNNER_STAMP" 2>/dev/null || true)"
+
+# Initialize or update Wine prefix if missing required artifacts or Proton runner changed
+if [ ! -s "$WINEPREFIX/system.reg" ] || [ ! -f "$SYS32/kernel32.dll" ] || [ "$PREV_RUNNER" != "$PROTON_ID" ]; then
+  echo "Initializing/updating Wine prefix at $WINEPREFIX (proton=$(basename "$PROTON")) ..." | tee -a "$LOG"
+  set +e
+  "$WINE" wineboot -u >>"$LOG" 2>&1
+  wb_rc=$?
+  "$WINESERVER_BIN" -w >>"$LOG" 2>&1
+  ws_rc=$?
+  set -e
+  if [ "$wb_rc" -ne 0 ] || [ "$ws_rc" -ne 0 ] || [ ! -s "$WINEPREFIX/system.reg" ] || [ ! -f "$SYS32/kernel32.dll" ]; then
+    {
+      echo "error: Wine prefix initialization failed (wineboot=$wb_rc, wineserver=$ws_rc)"
+      echo "Proton: $PROTON"
+      echo "Last 30 lines of $LOG:"
+      tail -n 30 -- "$LOG"
+    } >&2
+    exit 1
+  fi
+fi
+
+# Install patched vkd3d-proton (Wave32 cap + TypedBuffer coherence face fix) if present
+if [ "$HAS_PATCHED_VKD3D" -eq 1 ]; then
+  for vkd_dll in d3d12.dll d3d12core.dll; do
+    if ! is_pe64 "$HERE/vkd3d-proton/$vkd_dll"; then
+      echo "error: $HERE/vkd3d-proton/$vkd_dll is missing or not a 64-bit PE DLL" >&2
+      exit 1
+    fi
+    install_if_changed "$HERE/vkd3d-proton/$vkd_dll" "$SYS32/$vkd_dll" 1
+  done
+else
+  # Fall back to Proton's 64-bit vkd3d-proton DLLs if available
+  FOUND_PROTON_VKD3D=0
+  for vkd_dir in \
+    "$PROTON_LIB/lib/wine/vkd3d-proton/x86_64-windows" \
+    "$PROTON_LIB/lib64/wine/vkd3d-proton/x86_64-windows" \
+    "$PROTON_LIB/lib64/wine/vkd3d-proton" \
+    "$PROTON_LIB/lib/wine/vkd3d-proton"; do
+    if is_pe64 "$vkd_dir/d3d12.dll" && is_pe64 "$vkd_dir/d3d12core.dll"; then
+      install_if_changed "$vkd_dir/d3d12.dll" "$SYS32/d3d12.dll" 1
+      install_if_changed "$vkd_dir/d3d12core.dll" "$SYS32/d3d12core.dll" 1
+      FOUND_PROTON_VKD3D=1
+      break
+    fi
+  done
+  if [ "$FOUND_PROTON_VKD3D" -eq 0 ]; then
+    echo "warning: could not find 64-bit vkd3d-proton d3d12.dll/d3d12core.dll in $PROTON; falling back to prefix/Wine builtin d3d12" >&2
+  fi
+fi
+
+# Install 64-bit DXVK dxgi.dll from Proton (never fall back to default_pfx, which holds Wine's builtin dxgi)
+DXGI_SRC=""
+DXGI_CANDS=(
+  "$PROTON_LIB/lib/wine/dxvk/x86_64-windows/dxgi.dll"
+  "$PROTON_LIB/lib64/wine/dxvk/x86_64-windows/dxgi.dll"
+  "$PROTON_LIB/lib64/wine/dxvk/dxgi.dll"
+  "$PROTON_LIB/lib/wine/dxvk/dxgi.dll"
+)
+for dxgi_cand in "${DXGI_CANDS[@]}"; do
+  if is_pe64 "$dxgi_cand"; then
+    DXGI_SRC="$dxgi_cand"
+    break
+  fi
+done
+if [ -z "$DXGI_SRC" ]; then
+  {
+    echo "error: could not find a 64-bit DXVK dxgi.dll in $PROTON"
+    echo "Searched:"
+    printf '  %s\n' "${DXGI_CANDS[@]}"
+    echo "Use a Proton build that ships DXVK (Proton-CachyOS, GE-Proton, or Steam Proton)."
+  } >&2
+  exit 1
+fi
+install_if_changed "$DXGI_SRC" "$SYS32/dxgi.dll" 1
+
+# Seed/repair Proton's 64-bit libvkd3d support DLLs (needed by Wine's builtin d3dcompiler_47 -> wined3d
+# chain on fresh prefixes without a native d3dcompiler_47.dll). Search 64-bit paths before flat lib/.
+VKD3D_SRC=""
+for vkd3d_dir in \
+  "$PROTON_LIB/lib/vkd3d/x86_64-windows" \
+  "$PROTON_LIB/lib64/vkd3d/x86_64-windows" \
+  "$PROTON_LIB/share/default_pfx/drive_c/windows/system32" \
+  "$PROTON_LIB/lib64/vkd3d" \
+  "$PROTON_LIB/lib/vkd3d"; do
+  if is_pe64 "$vkd3d_dir/libvkd3d-shader-1.dll"; then
+    VKD3D_SRC="$vkd3d_dir"
+    break
+  fi
+done
+
+PREV_MANAGED_VKD3D=""
+if [ -f "$MANAGED_VKD3D_FILE" ]; then
+  PREV_MANAGED_VKD3D="$(cat "$MANAGED_VKD3D_FILE")"
+fi
+NEW_MANAGED_VKD3D=()
+for vkd3d_dll in libvkd3d-1.dll libvkd3d-shader-1.dll libvkd3d-utils-1.dll; do
+  if [ -n "$VKD3D_SRC" ] && is_pe64 "$VKD3D_SRC/$vkd3d_dll"; then
+    install_if_changed "$VKD3D_SRC/$vkd3d_dll" "$SYS32/$vkd3d_dll" 1
+    NEW_MANAGED_VKD3D+=("$vkd3d_dll")
+  elif printf '%s\n' "$PREV_MANAGED_VKD3D" | grep -qxF "$vkd3d_dll"; then
+    # Remove stale launcher-managed copy if user switched to a runner that no longer ships it
+    rm -f "$SYS32/$vkd3d_dll"
+  fi
+done
+if [ ${#NEW_MANAGED_VKD3D[@]} -gt 0 ]; then
+  printf '%s\n' "${NEW_MANAGED_VKD3D[@]}" > "$MANAGED_VKD3D_FILE"
+else
+  rm -f "$MANAGED_VKD3D_FILE"
+fi
+
+# Optional: if user placed 64-bit amdxcffx64.dll for FSR 4 in fsr4/ or bin/fsr/, install it into system32
+for fsr4_cand in "$HERE/fsr4/amdxcffx64.dll" "$HERE/bin/fsr/amdxcffx64.dll"; do
+  if is_pe64 "$fsr4_cand"; then
+    install_if_changed "$fsr4_cand" "$SYS32/amdxcffx64.dll"
+    break
+  fi
+done
+
+printf '%s\n' "$PROTON_ID" > "$RUNNER_STAMP"
+
+if [ -n "$LOCK_FD" ]; then
+  exec {LOCK_FD}>&-
+fi
+
+# Vulkan / Mesa / vkd3d-proton settings
+export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$HERE/cache/mesa}"
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
+export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
+# no_descriptor_heap avoids a black screen in-world on vkd3d-proton 3.2 + RADV by using
+# VK_EXT_descriptor_buffer instead of VK_EXT_descriptor_heap.
+export VKD3D_CONFIG="${VKD3D_CONFIG:-dxr11,no_descriptor_heap}"
+# Cap WaveLaneCountMax to 32 (and force Wave32 subgroup size on RADV) so larp.exe uses its
+# Wave32 compute lowerings instead of dropping 4 compute shaders (including the face network).
+# Harmless on NVIDIA GPUs (already max=32). Set VKD3D_FORCE_WAVE32=0 to disable.
+export VKD3D_FORCE_WAVE32="${VKD3D_FORCE_WAVE32:-1}"
+
+# Save supported user overrides before cleaning inherited LARP_* variables
+NO_NETNS="${LARP_NO_NETNS:-0}"
+USER_SONY_PAD="${SONY_PAD:-${LARP_SONY_PAD:-}}"
+USER_DUALSENSE_RUMBLE="${DUALSENSE_RUMBLE:-${LARP_DUALSENSE_RUMBLE:-}}"
+USER_HAPTICS_GAIN_DB="${HAPTICS_GAIN_DB:-${LARP_HAPTICS_GAIN_DB:-}}"
+USER_HAPTICS_LOG="${HAPTICS_LOG:-${LARP_HAPTICS_LOG:-}}"
+USER_PAD_EFFECTS_LOG="${PAD_EFFECTS_LOG:-${LARP_PAD_EFFECTS_LOG:-}}"
+USER_DUALSENSE_ICONS_PATH="${DUALSENSE_ICONS_PATH:-${LARP_DUALSENSE_ICONS_PATH:-}}"
+USER_PHONE_PHOTO_BACK="${PHONE_PHOTO_BACK:-${LARP_PHONE_PHOTO_BACK:-}}"
+USER_DSP_PASS="${DSP_PASS:-${LARP_DSP_PASS:-}}"
+USER_DSP_PASS_GAIN="${DSP_PASS_GAIN:-${LARP_DSP_PASS_GAIN:-}}"
+USER_DSP_PASS_MAX_IR="${DSP_PASS_MAX_IR:-${LARP_DSP_PASS_MAX_IR:-}}"
+USER_DSP_PHONE="${DSP_PHONE:-${LARP_DSP_PHONE:-}}"
+USER_DSP_LOG="${DSP_LOG:-${LARP_DSP_LOG:-}}"
+
+for k in $(env | grep -o '^LARP_[A-Z0-9_]*' || true); do unset "$k"; done
+export LARP_CACHE_DIR="$(win_path "$HERE/cache")"
+export LARP_DATA_DIR="$(win_path "$HERE/data")"
+if [ -d "$BIN/dlss" ]; then export LARP_DLSS_PATH="$(win_path "$BIN/dlss")"; fi
+if [ -d "$BIN/fsr" ]; then export LARP_FSR_PATH="$(win_path "$BIN/fsr")"; fi
+if [ -n "$OPT_FRAME_RATE" ]; then export LARP_FRAME_RATE="$OPT_FRAME_RATE"; fi
+if [ -n "${SHADER_OPT:-}" ]; then export LARP_SHADER_OPT="$SHADER_OPT"; fi
+if [ -n "${MESH_EDGE_FLAGS:-}" ]; then export LARP_MESH_EDGE_FLAGS="$MESH_EDGE_FLAGS"; fi
+if [ -n "$USER_SONY_PAD" ]; then export LARP_SONY_PAD="$USER_SONY_PAD"; fi
+if [ -n "$USER_DUALSENSE_RUMBLE" ]; then export LARP_DUALSENSE_RUMBLE="$USER_DUALSENSE_RUMBLE"; fi
+if [ -n "$USER_HAPTICS_GAIN_DB" ]; then export LARP_HAPTICS_GAIN_DB="$USER_HAPTICS_GAIN_DB"; fi
+if [ -n "$USER_HAPTICS_LOG" ]; then export LARP_HAPTICS_LOG="$USER_HAPTICS_LOG"; fi
+if [ -n "$USER_PAD_EFFECTS_LOG" ]; then export LARP_PAD_EFFECTS_LOG="$USER_PAD_EFFECTS_LOG"; fi
+if [ -n "$USER_PHONE_PHOTO_BACK" ]; then export LARP_PHONE_PHOTO_BACK="$USER_PHONE_PHOTO_BACK"; fi
+if [ -n "$USER_DSP_PASS" ]; then export LARP_DSP_PASS="$USER_DSP_PASS"; fi
+if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_GAIN"; fi
+if [ -n "$USER_DSP_PASS_MAX_IR" ]; then export LARP_DSP_PASS_MAX_IR="$USER_DSP_PASS_MAX_IR"; fi
+if [ -n "$USER_DSP_PHONE" ]; then export LARP_DSP_PHONE="$USER_DSP_PHONE"; fi
+if [ -n "$USER_DSP_LOG" ]; then export LARP_DSP_LOG="$USER_DSP_LOG"; fi
+if [ "${DUALSENSE_ICONS:-1}" != "0" ]; then
+  if [ -n "$USER_DUALSENSE_ICONS_PATH" ]; then
+    if [ -d "$USER_DUALSENSE_ICONS_PATH" ]; then
+      ICONS_DIR="$(cd "$USER_DUALSENSE_ICONS_PATH" && pwd)"
+      export LARP_DUALSENSE_ICONS_PATH="$(win_path "$ICONS_DIR")"
+    else
+      echo "warning: DUALSENSE_ICONS_PATH='$USER_DUALSENSE_ICONS_PATH' does not exist; keeping Xbox icons" >&2
+    fi
+  elif [ -d "$HERE/data/dualsense-icons" ]; then
+    export LARP_DUALSENSE_ICONS_PATH="$(win_path "$HERE/data/dualsense-icons")"
+  fi
+fi
+
+TITLE_WIN="$(win_path "$GAME_DIR/game_scarlett_master.exe")"
+ARGS=(run "$TITLE_WIN" --execute --console "$CONSOLE")
+if [ "$OPT_STREAM_BUDGET" != "default" ]; then
+  ARGS+=(--stream-budget "$OPT_STREAM_BUDGET")
+fi
+ARGS+=(--)
+if [ "${INTRO:-0}" != "1" ]; then
+  ARGS+=(-skipToIIS)
+fi
+
+NETNS_MODE="host"
+LAUNCH_CMD=()
+if [ "$NO_NETNS" = "1" ]; then
+  NETNS_MODE="host (LARP_NO_NETNS=1)"
+elif command -v unshare >/dev/null 2>&1 && unshare -rn true 2>/dev/null; then
+  NETNS_MODE="isolated"
+  LAUNCH_CMD=(unshare -rn)
+  # Inside a separate network namespace udev's netlink socket cannot reach
+  # winebus/SDL; setting SDL_JOYSTICK_DISABLE_UDEV=1 makes SDL watch /dev/input
+  # directly so controllers plugged in or woken mid-game are still detected.
+  if [ "${SDL_JOYSTICK_DISABLE_UDEV:-1}" != "0" ]; then
+    export SDL_JOYSTICK_DISABLE_UDEV=1
+  else
+    unset SDL_JOYSTICK_DISABLE_UDEV
+  fi
+else
+  NETNS_MODE="host (unshare unavailable)"
+fi
+
+cd "$HERE"
+echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, proton=$(basename "$PROTON"), wave32=$VKD3D_FORCE_WAVE32, netns=$NETNS_MODE)" | tee -a "$LOG"
+echo "Log: $LOG (symlink: $HERE/logs/play.log)"
+{
+  echo "[launcher] proton=$PROTON"
+  echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET"
+  echo "[launcher] dxgi=$DXGI_SRC"
+  echo "[launcher] libvkd3d=${VKD3D_SRC:-none}"
+  echo "[launcher] WINEDLLPATH=${WINEDLLPATH:-unset}"
+} >> "$LOG"
+
+LAUNCH_LOG_LINE="$(wc -l < "$LOG")"
+START_TS="$(date +%s)"
+
+set +e
+"${LAUNCH_CMD[@]}" "$WINE" "$EXE_PATH" "${ARGS[@]}" >> "$LOG" 2>&1
+rc=$?
+set -e
+
+ELAPSED="$(( $(date +%s) - START_TS ))"
+if [ "$rc" -ne 0 ]; then
+  RUN_LOG="$(tail -n +"$((LAUNCH_LOG_LINE + 1))" -- "$LOG" || true)"
+  RUN_LINE_COUNT="$(printf '%s\n' "$RUN_LOG" | wc -l)"
+  {
+    echo ""
+    echo "================================================================"
+    echo "ERROR: larp.exe exited with code $rc after ${ELAPSED}s"
+    echo "Proton: $(basename "$PROTON") | NetNS: $NETNS_MODE | Wave32: $VKD3D_FORCE_WAVE32"
+    echo "----------------------------------------------------------------"
+    if [ -z "$RUN_LOG" ]; then
+      echo "(no output captured from larp.exe)"
+    elif [ "$RUN_LINE_COUNT" -le 20 ]; then
+      printf '%s\n' "$RUN_LOG"
+    else
+      ERR_LINES="$(printf '%s\n' "$RUN_LOG" | grep -E -i 'err:module:|err:seh:|err:vulkan:|err:ntdll:|err:winediag:|ERROR|FATAL|panic|status c000|not found|failed to|cannot open' | tail -n 10 || true)"
+      if [ -n "$ERR_LINES" ]; then
+        echo "Key error lines:"
+        printf '%s\n' "$ERR_LINES"
+        echo "----------------------------------------------------------------"
+      fi
+      echo "Last 12 lines of log:"
+      printf '%s\n' "$RUN_LOG" | tail -n 12
+    fi
+    if grep -qE 'c0000135|import_dll' <<< "$RUN_LOG"; then
+      echo "----------------------------------------------------------------"
+      echo "Hint: Missing Windows DLL (0xc0000135). See import_dll lines above."
+    elif [ "$NETNS_MODE" = "isolated" ] && [ "$ELAPSED" -lt 10 ]; then
+      echo "----------------------------------------------------------------"
+      echo "Hint: Failed quickly inside network namespace; try LARP_NO_NETNS=1 ./launch-linux.sh"
+    fi
+    echo "Full log: $LOG"
+    echo "================================================================"
+  } >&2
+fi
+
+exit "$rc"

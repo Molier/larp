@@ -1,0 +1,68 @@
+# Linux Native Fixes & Build Guide
+
+This fork integrates the Linux / AMD RADV / PlayStation controller / phone-call / phone-camera fixes **natively** into the `larp` Rust workspace, with each feature merged as an individual PR on top of upstream:
+
+1. **`feat/phone-call-dsp`** — Native phone-call audio DSP fix in `crates/larp-hle/src/modules/dsp.rs` (`chad.dll` HLE). Passes short-IR phone convolutions (`<= 65536` floats) through with `5.0x` gain and a 4th-order Butterworth `300–3400 Hz` telephone band-pass filter while keeping long room reverbs (`>= 135168` floats) silent. Configurable via `LARP_DSP_PASS`, `LARP_DSP_PASS_GAIN`, `LARP_DSP_PASS_MAX_IR`, `LARP_DSP_PHONE`, and `LARP_DSP_LOG`.
+2. **`feat/phone-camera-copyback`** — Native GPU-to-CPU readback for the phone camera (`960x536` linear `R8G8B8A8_UNORM` 1-mip 1-slice single-sample render target) in `crates/larp-gpu/src/copyback/buffers.rs` & `watch.rs`, fixing black saved Gallery / SMS photos. Opt out with `LARP_PHONE_PHOTO_BACK=0`.
+3. **`feat/sony-controllers`** — Native PS5 DualSense (`054c:0ce6`, `054c:0df2`) and PS4 DualShock 4 (`054c:05c4`, `054c:09cc`, `054c:0ba0`) direct-HID stack over Wine's `Z:\dev\hidrawN` in `crates/larp-loader/src/{sony_pad,pad_effects,haptics}.rs` and `crates/larp-hle/src/modules/gameinput/sony_hid.rs`. Includes USB & Bluetooth support (with IEEE CRC-32), unpaired `0ba0` dongle filtering, shared device/generation tracking, RGB light bar (DualSense & DS4), L2/R2 adaptive triggers (DualSense), 4-ch 48 kHz WASAPI USB audio haptics (DualSense), identity-verified exit reset, and automatic fallback to SDL3/XInput. Opt out with `LARP_SONY_PAD=0`.
+4. **`feat/ps5-icons`** — Native PS5 controller picture (`platform.ttpf`) and Scaleform button prompt (`platform_ps5.input_icons.gfx`) overrides in `crates/larp-hle/src/modules/{ps5_icons,files,dstorage}.rs`, enabled when `LARP_DUALSENSE_ICONS_PATH` points at a directory containing those assets.
+5. **`feat/linux-launcher`** — Cross-compilation helper (`build.sh`), hardened Proton launcher (`launch-linux.sh` with `options.ini` support, fresh-prefix `libvkd3d-*` + 64-bit DXVK `dxgi.dll` handling, `SDL_JOYSTICK_DISABLE_UDEV=1` for mid-game controller hotplug inside `unshare -rn`, `LARP_NO_NETNS=1`, and concise failure diagnostics), and AMD RADV `vkd3d-proton` / `dxil-spirv` patches in `patches/`.
+6. **`feat/controller-hotplug`** — Startup diagnostic in `crates/larp-hle/src/modules/gameinput/sdl/hotplug.rs` that detects when Wine is running inside an isolated network namespace without `SDL_JOYSTICK_DISABLE_UDEV` and warns that hotplugged/woken controllers will not be seen.
+
+---
+
+## Building `larp.exe` on Linux
+
+Requirements:
+- Rust toolchain matching `rust-toolchain.toml` with target `x86_64-pc-windows-msvc`
+- `clang-cl`, `lld-link`, `llvm-lib`
+- An MSVC + Windows SDK sysroot (for example fetched with `xwin`), pointed to via `MSVC_SDK=/path/to/msvc` (or placed in `./deps/msvc`)
+- Either native `dxc` or precompiled `shader-replace/` assets (`SHADER_REPLACE_DIR=/path/to/shader-replace` or `../bin/shader-replace`)
+
+Build release binary:
+
+```bash
+./build.sh
+```
+
+Build and install directly into an extracted `larp` folder's `bin/` directory:
+
+```bash
+./build.sh --deploy /path/to/larp/bin
+```
+
+---
+
+## Launching on Linux (Proton / Wine)
+
+Copy `launch-linux.sh` (and your freshly built `larp.exe` into `bin/larp.exe`) into your extracted `larp` directory, or run directly from the repo with `GAME_DIR`:
+
+```bash
+GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
+```
+
+### AMD RADV `vkd3d-proton` Patches
+
+For AMD GPUs on Mesa RADV, apply the two patches in `patches/` to `vkd3d-proton` and its `subprojects/dxil-spirv` submodule and place the resulting 64-bit `d3d12.dll` and `d3d12core.dll` in `vkd3d-proton/` next to `launch-linux.sh`:
+
+- `patches/vkd3d-proton-wave32.patch` — Caps `WaveLaneCountMax` to 32 when `VKD3D_FORCE_WAVE32=1` so `larp.exe` uses Wave32 compute paths instead of dropping compute shaders.
+- `patches/dxil-spirv-typed-uav-coherence.patch` — Marks typed UAV buffers coherent to avoid RADV face-network / skinning corruption.
+
+---
+
+## Runtime Switches
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `FRAME_RATE` / `options.ini` | `options.ini` / `settings.ini` | `30`, `40`, or `60` FPS cap (`LARP_FRAME_RATE`) |
+| `STREAM_BUDGET` / `options.ini` | `default` | Streaming budget in MB (`--stream-budget`) |
+| `SONY_PAD` (`LARP_SONY_PAD`) | `1` | Set `0` to disable direct-HID DualSense/DS4 stack |
+| `DUALSENSE_RUMBLE` (`LARP_DUALSENSE_RUMBLE`) | `1` | Set `0` to disable HID motor rumble (pure 4-ch USB haptics) |
+| `HAPTICS_GAIN_DB` (`LARP_HAPTICS_GAIN_DB`) | `8.0` | DualSense 4-ch USB audio haptics gain in dB |
+| `DUALSENSE_ICONS_PATH` (`LARP_DUALSENSE_ICONS_PATH`) | `data/dualsense-icons` | Folder containing `platform.ttpf` and `platform_ps5.input_icons.gfx` |
+| `PHONE_PHOTO_BACK` (`LARP_PHONE_PHOTO_BACK`) | `1` | Set `0` to disable 960x536 phone-camera GPU->CPU readback |
+| `DSP_PASS` (`LARP_DSP_PASS`) | `4` | Phone-call DSP fix (`4` = short-IR phone streams, `0` = disabled) |
+| `DSP_PASS_GAIN` (`LARP_DSP_PASS_GAIN`) | `5.0` | Phone-call DSP gain multiplier |
+| `DSP_PHONE` (`LARP_DSP_PHONE`) | `300,3400` | Telephone band-pass `low,high` Hz (`0` = dry voice) |
+| `LARP_NO_NETNS` | `0` | Set `1` to disable `unshare -rn` network isolation |
+| `SDL_JOYSTICK_DISABLE_UDEV` | `1` (in netns) | Watch `/dev/input` so hotplugged/woken pads reach Wine inside `unshare -rn` |

@@ -1,0 +1,46 @@
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index bbe0021..32ff999 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -9343,6 +9343,17 @@ static void d3d12_device_caps_init_feature_options1(struct d3d12_device *device)
+     options1->WaveLaneCountMin = device->device_info.vulkan_1_3_properties.minSubgroupSize;
+     options1->WaveLaneCountMax = device->device_info.vulkan_1_3_properties.maxSubgroupSize;
+ 
++    {
++        char force_wave32[16];
++        if (vkd3d_get_env_var("VKD3D_FORCE_WAVE32", force_wave32, sizeof(force_wave32)) &&
++                strcmp(force_wave32, "1") == 0 && options1->WaveLaneCountMin <= 32)
++        {
++            options1->WaveLaneCountMax = 32;
++            INFO("VKD3D_FORCE_WAVE32=1: capping WaveLaneCountMax to 32 (hardware max %u).\n",
++                    device->device_info.vulkan_1_3_properties.maxSubgroupSize);
++        }
++    }
++
+     if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_WAVE64_SIMULATION))
+     {
+         options1->WaveLaneCountMin = max(options1->WaveLaneCountMin, 64);
+@@ -10338,6 +10349,8 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
+      * but it is useful to be able to modify the internal revision while developing since
+      * we have no mechanism for emitting dirty Git revisions. */
+     key = hash_fnv1_iterate_u64(key, vkd3d_shader_get_revision(NULL));
++    /* Bump shader interface key for TypedBuffer thread-group coherence fix (avoid reusing stale NonWritable SPIR-V). */
++    key = hash_fnv1_iterate_u32(key, 0x54425546u);
+     key = hash_fnv1_iterate_u32(key, device->d3d12_caps.options1.WaveLaneCountMin);
+     key = hash_fnv1_iterate_u32(key, device->d3d12_caps.options1.WaveLaneCountMax);
+     key = hash_fnv1_iterate_u32(key, device->bindless_state.flags);
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 8a552e2..096e208 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -3252,7 +3252,9 @@ static HRESULT vkd3d_setup_shader_stage(struct d3d12_pipeline_state *state, stru
+ 
+                 override_subgroup_size = true;
+             }
+-            else if (VKD3D_CONFIG_FLAG_IS_SET(FORCE_MINIMUM_SUBGROUP_SIZE) &&
++            else if ((VKD3D_CONFIG_FLAG_IS_SET(FORCE_MINIMUM_SUBGROUP_SIZE) ||
++                    (device->d3d12_caps.options1.WaveLaneCountMax == 32 &&
++                        device->device_info.vulkan_1_3_properties.maxSubgroupSize > 32)) &&
+                     d3d12_device_supports_required_subgroup_size_for_stage(device, stage))
+             {
+                 /* GravityMark checks WaveLaneCountMin and based on that uses a shader variant.
