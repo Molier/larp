@@ -43,6 +43,21 @@ pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
 pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
+/// `FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1` (`ffx_api.h`): the older,
+/// deprecated way to register a message callback. The loader we have
+/// (frame generation 4.0.1) answers it `FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE`
+/// (`result=2`, "the structure type given was not recognized ... likely a
+/// programming error", `ffx_api.h`'s `FfxApiReturnCodes`): the deprecated
+/// struct id, 1, is simply not dispatched by this loader - it was dropped
+/// in favour of [`CONFIGURE_GLOBALDEBUG`] (id 7, with an effect id), the
+/// one `prepare` below actually uses.
+#[allow(dead_code)]
+pub const CONFIGURE_GLOBALDEBUG1: u64 = 1;
+/// `FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG` (`ffx_api.h`): the current
+/// way to register a message callback, with an effect id (0: every
+/// effect) alongside the message pointer and the level. `ffxConfigure`
+/// with no context (`None`/null below) sets it globally.
+pub const CONFIGURE_GLOBALDEBUG: u64 = 7;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
@@ -226,6 +241,60 @@ pub struct ProviderVersion {
     pub header: Header,
     pub id: u64,
     pub name: *const u8,
+}
+
+/// `ffxApiMessage` (`ffx_api.h`): the runtime's own log line, as a type
+/// (`FfxApiMsgType`: 0 error, 1 warning) and a NUL-terminated wide
+/// string it owns only for the call.
+type Message = extern "C" fn(u32, *const u16);
+
+/// `ffxConfigureDescGlobalDebug1`: kept only for its type id's doc comment
+/// above (not used - see [`CONFIGURE_GLOBALDEBUG`]).
+#[repr(C)]
+#[allow(dead_code)]
+struct ConfigureGlobalDebug1 {
+    header: Header,
+    message: Message,
+    level: u32,
+}
+
+/// `ffxConfigureDescGlobalDebug`: the struct [`CONFIGURE_GLOBALDEBUG`]
+/// takes, one field longer than the deprecated `...GlobalDebug1`'s (the
+/// effect id, between the header and the message pointer).
+#[repr(C)]
+struct ConfigureGlobalDebug {
+    header: Header,
+    /// `FfxApiEffectId`: 0 for every effect (upscaling, frame generation,
+    /// ...), rather than naming one.
+    effect_id: u64,
+    message: Message,
+    level: u32,
+}
+
+/// `FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS`: errors and warnings,
+/// not every verbose line (`ffx_api.h`).
+const DEBUG_LEVEL_WARNINGS: u32 = 0x0000_0002;
+
+/// [`ConfigureGlobalDebug1::message`]: logs everything the runtime says,
+/// so a dispatch it refuses names the parameter at fault instead of
+/// just the return code (task A).
+extern "C" fn debug_message(kind: u32, message: *const u16) {
+    if message.is_null() {
+        return;
+    }
+    // SAFETY: the runtime passes a NUL-terminated wide string, valid for
+    // the call.
+    let mut len = 0usize;
+    while unsafe { *message.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: as above; `len` wide characters before the NUL.
+    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(message, len) });
+    if kind == 0 {
+        tracing::warn!(text, "FidelityFX: runtime error");
+    } else {
+        tracing::info!(text, "FidelityFX: runtime message");
+    }
 }
 
 pub type Context = *mut c_void;
