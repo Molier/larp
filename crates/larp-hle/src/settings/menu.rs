@@ -399,7 +399,8 @@ fn show(s: &State) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),
                 Tone::Fixed,
-                String::new(),
+                // How it stands all the same: what is fixed is in use.
+                super::ours_status(o.def.target),
             ),
             _ => {
                 let when = o.when(s.live);

@@ -705,30 +705,40 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// hdrPeakBrightnessGameDefaultNits, hdrPeakBrightnessManuallyChanged,
 /// hdrPeakBrightness, hdrBlackLevels, hdrFilmicMode, then gamma, whose place
 /// is known, 0x490): placed by that order and the fields' sizes, and checked
-/// against the values a block holds at the title's first apply
-/// ([`hdr_fields_check`]) before any is written.
+/// against the values a block holds ([`hdr_fields_check`]: at the title's
+/// applies until one holds them) before any is written.
 const HDR_FIELDS_AT: usize = 0x470;
 const HDR_MANUAL_AT: usize = 0x480;
 const HDR_PEAK_AT: usize = 0x484;
 
-/// The block's HDR fields lie where [`HDR_FIELDS_AT`] says (checked once).
+/// A block's HDR fields were seen to lie where [`HDR_FIELDS_AT`] says.
 static HDR_FIELDS: AtomicBool = AtomicBool::new(false);
-/// The title peak last written, in nits (0: none).
+/// The title peak in the block the title last applied, in nits, where the
+/// layer put it (0: none yet). Noted at the apply, not when a change is
+/// handed to the manager: the manager may not take that one.
 static TITLE_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Frames in a row the manager took no change for a peak it does not hold:
+/// it is given again at the next frame, this many times at most.
+static PEAK_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const PEAK_TRIES: u32 = 120;
 
-/// Reads the title's HDR settings in `block`, logs them, and says whether
-/// they look like them: two flags (0 or 1), an intensity and black level
-/// from 0 to 100, three luminances from 100 to 10,000 nits.
+/// Reads the title's HDR settings in `block` and says whether they look
+/// like them: two flags (0 or 1), an intensity and black level from 0 to
+/// 100, three luminances from 100 to 10,000 nits. Logs them where they do,
+/// and with `say` where they do not.
 ///
 /// # Safety
 /// As [`read`].
-unsafe fn hdr_fields_check(block: *const u8) -> bool {
+unsafe fn hdr_fields_check(block: *const u8, say: bool) -> bool {
     // SAFETY: the caller's block; the offsets lie inside it.
     let v: Vec<u32> = (0..8).map(|i| unsafe { read(block, HDR_FIELDS_AT + 4 * i, Kind::U32) } as u32).collect();
     let flag = |x: u32| x & 0xFF <= 1;
     let percent = |x: u32| x <= 100;
     let nits = |x: u32| (100..=10000).contains(&x);
     let ok = flag(v[0]) && percent(v[1]) && nits(v[2]) && nits(v[3]) && flag(v[4]) && nits(v[5]) && percent(v[6]) && flag(v[7]);
+    if !ok && !say {
+        return false;
+    }
     println!(
         "settings       the title's HDR settings: hdr {}, intensity {}, peak defaults {} (interface) {} (game), \
          set by hand {}, peak {}, black levels {}, filmic {}{}",
@@ -760,7 +770,6 @@ unsafe fn put_title_peak(block: *mut u8) -> Option<u32> {
         write(block, HDR_MANUAL_AT, Kind::Bool, 1.0);
         write(block, HDR_PEAK_AT, Kind::U32, f64::from(peak));
     }
-    TITLE_PEAK.store(peak, Ordering::Relaxed);
     Some(peak)
 }
 
@@ -776,12 +785,19 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    if first {
-        // SAFETY: the caller's block.
-        HDR_FIELDS.store(unsafe { hdr_fields_check(block) }, Ordering::Relaxed);
+    // Until a block holds them: one applied before the title has read its
+    // own settings may not (said for the first only).
+    // SAFETY: the caller's block.
+    if !HDR_FIELDS.load(Ordering::Relaxed) && unsafe { hdr_fields_check(block, first) } {
+        HDR_FIELDS.store(true, Ordering::Relaxed);
     }
     // SAFETY: the caller's block, writable.
     let title_peak = unsafe { put_title_peak(block) };
+    if let Some(peak) = title_peak {
+        // This block is the one the title makes current.
+        TITLE_PEAK.store(peak, Ordering::Relaxed);
+        PEAK_REFUSED.store(0, Ordering::Relaxed);
+    }
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -901,22 +917,29 @@ pub unsafe fn asking(manager: usize) {
         }
     }
     // The peak the title tonemaps for, where the layer's HDR look changed it.
-    if larp_gpu::hdr::active()
-        && HDR_FIELDS.load(Ordering::Relaxed)
-        && TITLE_PEAK.load(Ordering::Relaxed) != larp_gpu::hdr::title_peak().round() as u32
-        // SAFETY: our copy, BLOCK_SIZE bytes; what the title holds, logged
-        // before the first change of ours.
-        && (TITLE_PEAK.load(Ordering::Relaxed) != 0 || unsafe { hdr_fields_check(block) })
+    let mut peak_given = None;
+    if larp_gpu::hdr::active() && TITLE_PEAK.load(Ordering::Relaxed) != larp_gpu::hdr::title_peak().round() as u32 {
+        // Before the first change of ours, what the title holds is logged;
+        // and the current block may hold its HDR settings where the one
+        // first applied did not.
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        if TITLE_PEAK.load(Ordering::Relaxed) == 0 && unsafe { hdr_fields_check(block, true) } {
+            HDR_FIELDS.store(true, Ordering::Relaxed);
+        }
         // SAFETY: as above.
-        && let Some(peak) = unsafe { put_title_peak(block) }
-    {
-        given.push(format!("HDR peak brightness={peak}"));
+        if let Some(peak) = unsafe { put_title_peak(block) } {
+            peak_given = Some(peak);
+            given.push(format!("HDR peak brightness={peak}"));
+        }
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
         return;
     }
+    // A peak given again after the manager took no change ([`PEAK_REFUSED`]):
+    // not logged each time.
+    let again = given.len() == 1 && peak_given.is_some() && PEAK_REFUSED.load(Ordering::Relaxed) != 0;
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
     // not keep it.
@@ -928,6 +951,34 @@ pub unsafe fn asking(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
+    if let Some(peak) = peak_given
+        && changed & 1 == 0
+    {
+        // No apply follows. Its current block holds the peak already, or it
+        // refused the change: then the title still tonemaps for the old
+        // peak while the layer shows for the new one, and it is asked again.
+        // SAFETY: the manager's current block, BLOCK_SIZE bytes; read on
+        // the thread that writes it (the apply).
+        let held = unsafe {
+            let current = (manager + m.current_at) as *const u8;
+            read(current, HDR_MANUAL_AT, Kind::Bool) != 0.0 && read(current, HDR_PEAK_AT, Kind::U32) as u32 == peak
+        };
+        if held {
+            TITLE_PEAK.store(peak, Ordering::Relaxed);
+            PEAK_REFUSED.store(0, Ordering::Relaxed);
+        } else if PEAK_REFUSED.fetch_add(1, Ordering::Relaxed) < PEAK_TRIES {
+            QUEUED.store(true, Ordering::Release);
+        } else if PEAK_REFUSED.load(Ordering::Relaxed) == PEAK_TRIES + 1 {
+            tracing::warn!(
+                peak,
+                "settings: the title's settings manager does not take the HDR peak brightness; the title tonemaps for the peak it had (asked again at the next change of a setting)"
+            );
+        }
+    }
+    if again {
+        drop(copy);
+        return;
+    }
     println!(
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),

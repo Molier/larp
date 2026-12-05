@@ -23,8 +23,9 @@
 //!   reports the HDR10 colour space: on Wine, its Wayland driver with the
 //!   compositor's HDR on), `on`, `off`. Taken at the title's asking, once.
 //! - `hdr_tonemapper` (`LARP_HDR_TONEMAP`): `title` (default; the title
-//!   tonemaps for the peak) or `psychov` (experimental: RenoDX's PsychoV
-//!   maps to the peak a picture the title already tonemapped for it; not
+//!   tonemaps for the peak) or `psychov` (experimental and unfinished:
+//!   RenoDX's PsychoV maps to the peak a picture the title already
+//!   tonemapped for it, which leaves highlights at about half the peak; not
 //!   RenoDX's full retrofit, which takes the title's picture before its own
 //!   tonemapper).
 //! - `hdr_peak` (`LARP_HDR_PEAK`): the display's peak in nits, 1000.
@@ -125,6 +126,19 @@ fn changed() {
             title_peak = title_peak(),
             "HDR: the look changed"
         );
+        psychov_said();
+    }
+}
+
+/// Says once, where PsychoV is in use, that it is unfinished: it runs over
+/// the title's own tonemapping, which with the default peak and paper white
+/// leaves a 1000-nit highlight at about 540 nits.
+fn psychov_said() {
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if look().tonemapper == Tonemapper::PsychoV && !ONCE.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "HDR: the PsychoV tonemapper is experimental and unfinished: it runs over the title's own tonemapping, so highlights reach about half the peak and colours shift; hdr_tonemapper=title is the finished path (said once)"
+        );
     }
 }
 
@@ -212,6 +226,7 @@ pub fn enable() -> bool {
                 title_peak = title_peak(),
                 "HDR: on; the title renders HDR and the layer presents HDR10"
             );
+            psychov_said();
         }
         on
     })
@@ -227,20 +242,15 @@ pub fn status() -> String {
     match ENABLED.get() {
         None => "decided when the title starts its device".to_owned(),
         Some(false) => format!("off: {}", OFF_BECAUSE.get().copied().unwrap_or("off")),
+        // One line of the menu: 74 characters at most.
         Some(true) => {
             let l = look();
-            let shown = if HDR10.load(Ordering::Relaxed) { "HDR10" } else { "SDR (the swap chain refused HDR10)" };
+            let shown = if HDR10.load(Ordering::Relaxed) { "HDR10" } else { "SDR (no HDR10 here)" };
             match l.tonemapper {
-                Tonemapper::Title => format!(
-                    "{shown}; the title tonemaps for {:.0} nits, shown at a peak of {:.0}, paper white {:.0}",
-                    title_peak(),
-                    l.peak,
-                    l.paper_white
-                ),
-                Tonemapper::PsychoV => format!(
-                    "{shown}; PsychoV (experimental) over the title's tonemapping, to a peak of {:.0} nits, paper white {:.0}",
-                    l.peak, l.paper_white
-                ),
+                Tonemapper::Title => format!("{shown}; peak {:.0}, paper white {:.0} nits", l.peak, l.paper_white),
+                Tonemapper::PsychoV => {
+                    format!("{shown}; PsychoV (EXPERIMENTAL); peak {:.0}, paper white {:.0}", l.peak, l.paper_white)
+                }
             }
         }
     }
