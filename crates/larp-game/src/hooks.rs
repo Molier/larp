@@ -967,6 +967,44 @@ pub struct ViewItems {
     pub pool_generations_at: usize,
 }
 
+/// A range allocator of the title's (offsets of its globals in the image):
+/// ranges of one space handed to the handles below `first_free` (a u16 in
+/// the image), each handle a node of `node` bytes in the array whose address
+/// is at `nodes` (u32 count of nodes at `node_count`); the nodes from
+/// `first_free` up are the free ranges, the u16s at `head` and `tail` name
+/// the two ends. Every node is in one list in address order (u16 index of
+/// the next node at `next_at`, of the previous at `prev_at`, 0xFFFF for
+/// none), its u32 start at `offset_at`, its u32 size at `size_at` (0 for a
+/// handle that holds no range). Every reader and writer of the nodes runs
+/// under one lock of the title's.
+///
+/// `free(handle)` gives a handle's range back. With neither neighbour free
+/// it walks back along the list to the previous free node and stops only
+/// there (or at `head`): a list that turns in a circle among held ranges
+/// keeps it, the lock and every thread that wants the lock turning for
+/// ever. `alloc_front(handle, size) -> bool` and `alloc_back(handle, size)
+/// -> bool` give a handle a range from the free ranges' first or last fit,
+/// and assume the handle holds none: their one caller frees and allocates
+/// under two takings of the lock, after reading the size without it, so
+/// two threads resizing one entry give its handle a second place in the
+/// list, which is how such a circle can come about.
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    pub free: Function,
+    pub alloc_front: Function,
+    pub alloc_back: Function,
+    pub nodes: usize,
+    pub node_count: usize,
+    pub first_free: usize,
+    pub head: usize,
+    pub tail: usize,
+    pub node: usize,
+    pub next_at: usize,
+    pub prev_at: usize,
+    pub offset_at: usize,
+    pub size_at: usize,
+}
+
 /// The frame heaps as the title's globals hold them (offsets in the image),
 /// valid once `frameheap_init_layout` has run.
 #[derive(Debug, Clone, Copy)]
@@ -1238,6 +1276,9 @@ pub struct Hooks {
     /// of the free list besides the pool's init and its alloc; its callers
     /// reach it through a jump and a tail call.
     pub view_pool_free: Option<Function>,
+    /// The title's range allocator whose free walks a list without an end
+    /// (`apps/larp` `range_guard.rs`).
+    pub ranges: Option<RangeAllocator>,
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`
     /// (xmm0, rdx, r8d, xmm3; the band in eax): the first `i` below `n`
     /// with `thresholds[i] > d2 * scale` (an unordered compare is not
@@ -1675,6 +1716,23 @@ const HOOKS: &[Hooks] = &[Hooks {
         rva: 0x4FB_0580,
         entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
         rip_relative: &[6],
+    }),
+    ranges: Some(RangeAllocator {
+        // push r15; push r14; push r13.
+        free: Function { rva: 0xAD_5100, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        // push rsi; sub rsp, 20h.
+        alloc_front: Function { rva: 0x262_6830, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        alloc_back: Function { rva: 0x262_6930, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        nodes: 0x908_F020,
+        node_count: 0x908_F01C,
+        first_free: 0x908_F02E,
+        head: 0x908_F030,
+        tail: 0x908_F032,
+        node: 20,
+        next_at: 0,
+        prev_at: 2,
+        offset_at: 8,
+        size_at: 0xC,
     }),
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).

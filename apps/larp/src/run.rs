@@ -219,6 +219,7 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    crate::range_guard::install(&hash, image.base());
     // Native Sony PlayStation (DualSense & DualShock 4) effects and haptics hooks.
     let _sony_pad_guard = SonyPadGuard;
     let sony_hooks_known = larp_game::hooks::hooks(&hash).is_some();

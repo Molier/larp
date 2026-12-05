@@ -16,6 +16,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod range_guard;
 mod run;
 mod shader;
 mod subrender;
