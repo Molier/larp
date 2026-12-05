@@ -53,6 +53,7 @@ pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod fsrfg_hdr;
 pub mod capture;
 pub mod console;
 pub mod copyback;

@@ -29,11 +29,14 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
+use crate::fsrfg_hdr;
 
 /// `FfxApiCreateContextFramegenerationFlags`.
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
@@ -201,6 +204,12 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// The context runs on an `R16G16B16A16_FLOAT` scRGB surface of our
+    /// own instead of the title's `R10G10B10A2_UNORM` PQ one
+    /// (`crate::fsrfg_hdr`): the provider we have refuses the latter
+    /// with the high-dynamic-range flag set (`FFX_API_RETURN_ERROR_PARAMETER`,
+    /// seen at world load; `docs/private/current-handoff.md`).
+    bridge: bool,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -263,6 +272,16 @@ impl Context {
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
+        // The provider we have answers FFX_API_RETURN_ERROR_PARAMETER for
+        // an R10G10B10A2_UNORM back buffer with HIGH_DYNAMIC_RANGE set
+        // (world load onward, under HDR10 output); it takes
+        // R16G16B16A16_FLOAT (scRGB) with that flag, as the title's own
+        // half-float picture already does. Bridge through our own
+        // scRGB surface (`crate::fsrfg_hdr`) rather than the title's PQ
+        // one, as OptiScaler's FSR frame-generation wrapper does for
+        // HDR10 swap chains (`FfxApi_Dx12_FG.cpp`).
+        let bridge = format == DXGI_FORMAT_R10G10B10A2_UNORM && flags & HIGH_DYNAMIC_RANGE != 0;
+        let real_format = if bridge { DXGI_FORMAT_R16G16B16A16_FLOAT } else { format };
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
         let mut desc = CreateDesc {
@@ -270,7 +289,7 @@ impl Context {
             flags,
             display: size,
             max_render: render,
-            format: ffx::surface_format(format),
+            format: ffx::surface_format(real_format),
         };
         let mut handle: ffx::Context = std::ptr::null_mut();
         // SAFETY: a chain of descriptions that live until the call returns;
@@ -284,7 +303,7 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, next: AtomicU64::new(0), provider, memory })
+        Ok(Context { handle, next: AtomicU64::new(0), provider, memory, bridge })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -294,6 +313,32 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
+        // The context runs on our own scRGB surface instead of the
+        // title's PQ one (`Context::make`'s note); decode into it ahead
+        // of the dispatch below, and encode its generated picture back
+        // into the title's real output after.
+        let bridged = if self.bridge {
+            fsrfg_hdr::textures(f.size).inspect(|(input, _)| {
+                if fsrfg_hdr::decode(list, f.picture, input) {
+                    // SAFETY: an open list; our texture, which this
+                    // module always leaves in the unordered-access
+                    // state outside this very call.
+                    unsafe {
+                        list.ResourceBarrier(&[fsrfg_hdr::barrier(
+                            input,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let (picture, output_texture, format) = match &bridged {
+            Some((input, output)) => (input, output, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            None => (f.picture, f.output, f.format),
+        };
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
@@ -343,12 +388,12 @@ impl Context {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
         let mut outputs = [Resource::NONE; 4];
-        outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let (_, transfer, luminance) = transfer(f.format, f.space);
+        outputs[0] = ffx::resource(output_texture, ffx::STATE_UNORDERED_ACCESS);
+        let (_, transfer, luminance) = transfer(format, f.space);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
-            picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
+            picture: ffx::resource(picture, ffx::STATE_COMPUTE_READ),
             outputs,
             count: 1,
             reset: f.reset,
@@ -361,6 +406,30 @@ impl Context {
         let result = unsafe { (api.dispatch)(&mut handle, &generate.header) };
         if result != OK {
             return Err(format!("the generation returned FidelityFX {result}"));
+        }
+        if let Some((input, output)) = &bridged {
+            // SAFETY: an open list; both ours, left as the dispatch above
+            // left them (the input in the shader-read state this fn put
+            // it in; the output, FidelityFX's own write, unordered
+            // access): decode them into the title's real output, then
+            // put each back to the state this module always keeps it in
+            // between calls.
+            unsafe {
+                list.ResourceBarrier(&[
+                    fsrfg_hdr::barrier(input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    fsrfg_hdr::barrier(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                ]);
+            }
+            fsrfg_hdr::encode(list, output, f.output);
+            // SAFETY: as above: back to unordered access, as this
+            // module always keeps it.
+            unsafe {
+                list.ResourceBarrier(&[fsrfg_hdr::barrier(
+                    output,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
         }
         Ok(())
     }
