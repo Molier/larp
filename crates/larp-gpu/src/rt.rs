@@ -3652,7 +3652,15 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
             String::from_utf8_lossy(b).into_owned()
         });
-        tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
+        if crate::host::on_wine() {
+            tracing::warn!(
+                what,
+                errors = text.unwrap_or_default(),
+                "host ray tracing: a pass of ours does not compile (under Wine/Proton, install native d3dcompiler_47.dll e.g. via `winetricks d3dcompiler_47`)"
+            );
+        } else {
+            tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
+        }
         return None;
     }
     let code = code?;

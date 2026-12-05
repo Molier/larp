@@ -48,6 +48,7 @@ pub use larp_gpu::sharpen;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
+pub use larp_gpu::on_wine;
 pub use larp_gpu::reflex;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
