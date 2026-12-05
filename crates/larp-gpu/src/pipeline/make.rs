@@ -144,7 +144,10 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // One kept once made ([`Pending::keep_warmed`]) is made from its blob
+        // too: a worker creates it now, while the menu holds, not the first
+        // draw that asks for it.
+        let warming = !self.computes() && !self.keep_warmed() && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -165,7 +168,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || (made.is_some() && self.keep_warmed()) || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -202,6 +205,23 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// Whether it has a mesh stage (the world's materials draw with those).
+    fn has_mesh(&self) -> bool {
+        self.shaders.iter().any(|s| s.stage == "mesh")
+    }
+
+    /// Whether a graphics pipeline nothing has asked for yet is kept once
+    /// made, not released ([`Keep`]): its first draw then finds it made and
+    /// does not wait while a worker makes it again from its blob (a tenth of
+    /// a second mostly, the world's first draws of a material in a drive).
+    fn keep_warmed(&self) -> bool {
+        match keep() {
+            Keep::Compute => false,
+            Keep::Mesh => self.has_mesh(),
+            Keep::All => true,
+        }
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -295,6 +315,34 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
             })
         }
     }
+}
+
+/// Which pipelines are kept once made though nothing asked for them
+/// (`LARP_KEEP_PIPELINES`): `compute` only (as before), `mesh` (default:
+/// compute and those with a mesh stage) or `all`. Kept ones stay in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keep {
+    Compute,
+    Mesh,
+    All,
+}
+
+fn keep() -> Keep {
+    static KEEP: OnceLock<Keep> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let asked = std::env::var("LARP_KEEP_PIPELINES").unwrap_or_default();
+        let keep = match asked.trim().to_ascii_lowercase().as_str() {
+            "compute" => Keep::Compute,
+            "all" => Keep::All,
+            "" | "mesh" => Keep::Mesh,
+            other => {
+                tracing::warn!("LARP_KEEP_PIPELINES={other}: not compute, mesh or all; mesh");
+                Keep::Mesh
+            }
+        };
+        tracing::info!(?keep, "pipelines: kept once made though nothing asked for them (LARP_KEEP_PIPELINES)");
+        keep
+    })
 }
 
 /// Graphics pipelines kept for the draws that asked for them, compute
