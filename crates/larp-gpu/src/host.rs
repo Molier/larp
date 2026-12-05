@@ -1444,11 +1444,20 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                tracing::info!("device-removed data on (LARP_D3D12_DRED): breadcrumbs and page faults");
+            } else {
+                tracing::warn!("device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it");
             }
+        }
+        // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
+        // loaded before the device. Unset, nothing of it is loaded or run.
+        if crate::slfg::backend_streamline() {
+            crate::slfg::init();
         }
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
@@ -1481,10 +1490,15 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        // With Streamline's frame generation the direct queue is made through
+        // its device proxy (the native queue behind it is ours to submit on).
+        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
+            Some(queue) => queue,
+            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?,
+        };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
@@ -9158,6 +9172,15 @@ impl Host {
             // back without stopped lists on this host.
             let crumbs = match dred.GetAutoBreadcrumbsOutput() {
                 Ok(crumbs) => crumbs,
+                // Without the settings the runtime answers DXGI_ERROR_UNSUPPORTED
+                // (0x887A0004), which reads like the removal's reason: it is not.
+                Err(_) if !dred_on() => {
+                    text.push_str(
+                        "; no breadcrumbs: device-removed data is off (LARP_D3D12_DRED=1 records the command \
+                         each list stopped at and the faulting address)",
+                    );
+                    return text;
+                }
                 Err(e) => {
                     text.push_str(&format!("; no breadcrumbs ({e})"));
                     return text;
@@ -9174,6 +9197,16 @@ impl Host {
                 node = p.pNext;
             }
             text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
+            // No list in flight and no faulting address: the GPU was not
+            // stopped in a command of ours. The removal came from outside the
+            // lists (the driver itself, e.g. NVIDIA's shader heap filled, or
+            // a reset), which a switch on what the lists do will not change.
+            if progress.is_empty() && fault_va.is_none() {
+                text.push_str(
+                    "; no list was in flight and no page fault: the device was removed outside our command \
+                     lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
+                );
+            }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
@@ -11777,6 +11810,12 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 4;
 
+/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
+/// frame generation owns it (`crate::slfg::buffers`).
+fn buffers() -> u32 {
+    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -12410,10 +12449,11 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -12447,18 +12487,23 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // The colour spaces of what is laid: the picture's, then the planes'.
         let laid_in: Vec<u32> = std::iter::once(space_of(0)).chain(over.iter().map(|plane| plane.4)).collect();
-        if crate::dlssfg::present(
-            self,
-            &p.swap_chain,
-            shown,
-            &laid,
-            &laid_in,
-            [own.0, own.1],
-            [width, height],
-            picture_format,
-            format,
-            read_now,
-        ) {
+        // Streamline's frame generation (`crate::slfg`): the swap chain is
+        // its own and generates at our present; larp's own stays out.
+        let streamline = crate::slfg::live();
+        if !streamline
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                &laid_in,
+                [own.0, own.1],
+                [width, height],
+                picture_format,
+                format,
+                read_now,
+            )
+        {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -12581,7 +12626,13 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
+                if streamline {
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                }
                 presented(p.swap_chain.Present(0, present_flags()));
+                if streamline {
+                    crate::slfg::after_present();
+                }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -12628,14 +12679,31 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // With Streamline's frame generation: through its factory proxy
+            // and on its queue proxy, so the swap chain is its proxy.
+            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+            });
+            let swap_chain = match proxied {
+                Some(Ok(swap_chain)) => {
+                    crate::slfg::swap_chain_made(true, None);
+                    swap_chain
+                }
+                Some(Err(e)) => {
+                    crate::slfg::swap_chain_made(false, Some(&e));
+                    factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?
+                }
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             let hdr10 = crate::hdr::active() && crate::hdr::prepare(&swap_chain);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until

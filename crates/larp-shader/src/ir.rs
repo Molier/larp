@@ -709,6 +709,37 @@ thread_local! {
     static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// See [`stall_guard_off`].
+    static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`note_still_wide`].
+    static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
+/// in front of a region that reads lanes and has any loop): for a console wave64 compute
+/// program that the guard leaves at 64 lanes on a host of 32-lane waves, which refuses its
+/// pipeline, so the program would not run at all ([`without_stall_guard`]). A skip in front
+/// of a loop that provably never ends for a wave with no lane is kept either way.
+pub(crate) fn stall_guard_off() -> bool {
+    STALL_GUARD_OFF.get()
+}
+
+/// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
+/// ([`note_still_wide`]).
+pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let before = STALL_GUARD_OFF.replace(true);
+    let wide = STILL_WIDE.replace(false);
+    let r = f();
+    STALL_GUARD_OFF.set(before);
+    (r, STILL_WIDE.replace(wide))
+}
+
+/// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
+pub(crate) fn note_still_wide() {
+    STILL_WIDE.set(true);
+}
+
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let before = GONE.replace(on);
@@ -1170,7 +1201,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+        // A loop that provably never ends for a wave with no lane is always guarded. The
+        // second test (a region that reads lanes and has any loop at all) is a cautious one
+        // that also holds for loops bounded by scalar counters, which end on any wave; it is
+        // left out under `stall_guard_off`.
+        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1317,11 +1352,36 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
     set[i / 64] >> (i % 64) & 1 != 0
 }
 
-/// In [`Reg`] order, which is also index order.
+/// In [`Reg`] order, which is also index order. Ported from slatefield's
+/// sparse register-set walk in VIctory/Darner: most blocks use only a
+/// handful of the 513 possible registers.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    (0..REGS)
-        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
-        .map(reg_at)
+    let (mut word, mut bits) = (0, set[0]);
+    std::iter::from_fn(move || loop {
+        if bits != 0 {
+            let at = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            return (at < REGS).then(|| reg_at(at));
+        }
+        word += 1;
+        bits = *set.get(word)?;
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_members_match_a_full_scan_in_register_order() {
+    let verify = |set: RegSet| {
+        let scan = (0..REGS).filter(|&i| (set[i / 64] >> (i % 64)) & 1 != 0).map(reg_at);
+        assert!(members(&set).eq(scan));
+    };
+    verify([0; REGS.div_ceil(64)]);
+    verify([u64::MAX; REGS.div_ceil(64)]); // Includes padding in the final word.
+    let mut spread = [0; REGS.div_ceil(64)];
+    for i in [0, 63, 64, 255, 256, 257, 319, 320, REGS - 1] {
+        insert(&mut spread, reg_at(i));
+        verify(spread);
+    }
 }
 
 /// `outs` is sorted by register, and holds every register live out.

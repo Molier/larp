@@ -50,6 +50,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
@@ -114,6 +115,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
