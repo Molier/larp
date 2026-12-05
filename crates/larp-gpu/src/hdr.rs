@@ -166,6 +166,12 @@ fn ui_white_fixed() -> Option<f32> {
     })
 }
 
+/// The current paper white in nits, for callers that only need that one
+/// value (`crate::overlay`'s HDR composite pass): see [`look`].
+pub fn paper_white() -> f32 {
+    look().paper_white
+}
+
 /// The look asked for now.
 pub fn look() -> Look {
     let paper_white = f32::from_bits(PAPER_WHITE.load(Ordering::Relaxed));
