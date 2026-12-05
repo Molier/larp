@@ -613,11 +613,13 @@ extern "system" fn initialize_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let saves = runtime::title().saves();
+    tracing::info!(dir = %saves.display(), "game save: provider asked for");
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         Err(NO_ACCESS)
     } else {
         Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
     };
+    tracing::info!(ok = result.is_ok(), "game save: provider opened");
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
 extern "system" fn initialize_result(
@@ -639,6 +641,7 @@ extern "system" fn quota_async(
     let result = get(provider)
         .ok_or(E_INVALIDARG)
         .map(|p| xasync::bytes(p.remaining() as i64));
+    tracing::info!(ok = result.is_ok(), "game save: quota asked for");
     xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
@@ -883,6 +886,10 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    // Every save the title makes, and our answer: a refused one is otherwise
+    // silent, and the title shows nothing either.
+    let dir = get(update).map(|u| u.dir.display().to_string());
+    tracing::info!(dir = dir.as_deref().unwrap_or("?"), hr = format_args!("{hr:#010x}"), "game save: submitted");
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
