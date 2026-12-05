@@ -38,6 +38,7 @@ Optional environment variables:
   DSP_PHONE=300,3400|0                 Phone speaker band-pass in Hz, or 0 for dry voice
   DSP_LOG=1                            Log audio DSP stream activations and phone block peaks
   LARP_EXE=/path/to/larp.exe           Override larp.exe path
+  D3DCOMPILER_47=/path/to/dll          Native 64-bit d3dcompiler_47.dll (default: bin/)
   MESA_VK_DEVICE_SELECT=...            Optional Vulkan GPU selector (e.g. 1002:7550!)
   DXVK_FILTER_DEVICE_NAME=...          Optional DXGI GPU name filter
   VKD3D_FILTER_DEVICE_NAME=...         Optional vkd3d-proton GPU name filter
@@ -488,6 +489,33 @@ if [ -z "$DXGI_SRC" ]; then
   exit 1
 fi
 install_if_changed "$DXGI_SRC" "$SYS32/dxgi.dll" 1
+
+# larp.exe compiles its host ray-tracing compute shaders with d3dcompiler_47. Wine's
+# builtin compiler (libvkd3d-shader) does not implement Load4/Load/InterlockedAdd on
+# RWByteAddressBuffer, so those shaders fail with E5005 and host ray tracing is turned
+# off (visible as degraded lighting). Prefer a native 64-bit Microsoft d3dcompiler_47.dll
+# dropped in bin/ (or next to larp.exe) and install it into the prefix.
+NATIVE_D3DCOMPILER=""
+for d3dcompiler_cand in \
+  "${D3DCOMPILER_47:-}" \
+  "$BIN/d3dcompiler_47.dll" \
+  "$(dirname "$EXE_PATH")/d3dcompiler_47.dll" \
+  "$HERE/deps/d3dcompiler_47.dll"; do
+  [ -n "$d3dcompiler_cand" ] || continue
+  if [ -f "$d3dcompiler_cand" ]; then
+    if ! is_pe64 "$d3dcompiler_cand"; then
+      echo "error: $d3dcompiler_cand is not a 64-bit Windows PE DLL (a 32-bit/SysWOW64 d3dcompiler_47.dll cannot be used by larp.exe)" >&2
+      exit 1
+    fi
+    NATIVE_D3DCOMPILER="$d3dcompiler_cand"
+    break
+  fi
+done
+if [ -n "$NATIVE_D3DCOMPILER" ]; then
+  install_if_changed "$NATIVE_D3DCOMPILER" "$SYS32/d3dcompiler_47.dll" 1
+else
+  echo "warning: native d3dcompiler_47.dll not found; Wine's builtin HLSL compiler lacks RWByteAddressBuffer Load4/Load/InterlockedAdd, so host ray tracing will be disabled (lighting degradation). Put a 64-bit Microsoft d3dcompiler_47.dll in $BIN/ or set D3DCOMPILER_47=/path/to/d3dcompiler_47.dll." >&2
+fi
 
 # Seed/repair Proton's 64-bit libvkd3d support DLLs (needed by Wine's builtin d3dcompiler_47 -> wined3d
 # chain on fresh prefixes without a native d3dcompiler_47.dll). Search 64-bit paths before flat lib/.

@@ -6,7 +6,7 @@ This fork integrates the Linux / AMD RADV / PlayStation controller / phone-call 
 2. **`feat/phone-camera-copyback`** — Native GPU-to-CPU readback for the phone camera (`960x536` linear `R8G8B8A8_UNORM` 1-mip 1-slice single-sample render target) in `crates/larp-gpu/src/copyback/buffers.rs` & `watch.rs`, fixing black saved Gallery / SMS photos. Opt out with `LARP_PHONE_PHOTO_BACK=0`.
 3. **`feat/sony-controllers`** — Native PS5 DualSense (`054c:0ce6`, `054c:0df2`) and PS4 DualShock 4 (`054c:05c4`, `054c:09cc`, `054c:0ba0`) direct-HID stack over Wine's `Z:\dev\hidrawN` in `crates/larp-loader/src/{sony_pad,pad_effects,haptics}.rs` and `crates/larp-hle/src/modules/gameinput/sony_hid.rs`. Includes USB & Bluetooth support (with IEEE CRC-32), unpaired `0ba0` dongle filtering, shared device/generation tracking, RGB light bar (DualSense & DS4), L2/R2 adaptive triggers (DualSense), 4-ch 48 kHz WASAPI USB audio haptics (DualSense), identity-verified exit reset, and automatic fallback to SDL3/XInput. Opt out with `LARP_SONY_PAD=0`.
 4. **`feat/ps5-icons`** — Native PS5 controller picture (`platform.ttpf`) and Scaleform button prompt (`platform_ps5.input_icons.gfx`) overrides in `crates/larp-hle/src/modules/{ps5_icons,files,dstorage}.rs`, enabled when `LARP_DUALSENSE_ICONS_PATH` points at a directory containing those assets.
-5. **`feat/linux-launcher`** — Cross-compilation helper (`build.sh`), hardened Proton launcher (`launch-linux.sh` with `options.ini` support, fresh-prefix `libvkd3d-*` + 64-bit DXVK `dxgi.dll` handling, `SDL_JOYSTICK_DISABLE_UDEV=1` for mid-game controller hotplug inside `unshare -rn`, `LARP_NO_NETNS=1`, and concise failure diagnostics), and AMD RADV `vkd3d-proton` / `dxil-spirv` patches in `patches/`.
+5. **`feat/linux-launcher`** — Cross-compilation helper (`build.sh`), hardened Proton launcher (`launch-linux.sh` with `options.ini` support, fresh-prefix `libvkd3d-*` + 64-bit DXVK `dxgi.dll` handling, native `d3dcompiler_47.dll` install for host ray tracing, `SDL_JOYSTICK_DISABLE_UDEV=1` for mid-game controller hotplug inside `unshare -rn`, `LARP_NO_NETNS=1`, and concise failure diagnostics), and AMD RADV `vkd3d-proton` / `dxil-spirv` patches in `patches/`.
 6. **`feat/controller-hotplug`** — Startup diagnostic in `crates/larp-hle/src/modules/gameinput/sdl/hotplug.rs` that detects when Wine is running inside an isolated network namespace without `SDL_JOYSTICK_DISABLE_UDEV` and warns that hotplugged/woken controllers will not be seen.
 7. **`feat/dualsense-speaker`** — DualSense internal-speaker playback in `crates/larp-loader/src/{haptics,pad_audio,sony_pad}.rs`, ported from [VIctory-xmem#589](https://github.com/lobomfz/VIctory-xmem/pull/589). Recreates the PS5 build's mono `Pad` mix group with byte-checked patches to the title's mixer, so the controller-speaker sounds (effect route 6: phone, GPS, cop radio, some mini-game audio) play on channels 1 and 2 of the 4-ch USB endpoint beside the haptics, and unmutes the pad's speaker over HID. USB only. Configurable via `LARP_SPEAKER`, `LARP_SPEAKER_GAIN_DB`, and `LARP_SPEAKER_SCANNER`.
 
@@ -50,6 +50,21 @@ GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
 ```
 
 Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `data/`, `logs/` and `prefix/` each get a `.gitignore` holding only `*`, and a game directory placed inside the checkout is added to the clone's own `.git/info/exclude`. `larp.exe` refuses to write game-derived data into any other existing directory of the checkout; point `LARP_CACHE_DIR` or `LARP_DATA_DIR` outside it, at a directory that does not exist yet (it is created with that `.gitignore`), or at one that already holds it.
+
+### Native `d3dcompiler_47.dll` (host ray tracing)
+
+`larp.exe` compiles three small host ray-tracing compute shaders through `d3dcompiler_47.dll`. Wine's builtin copy is backed by `libvkd3d-shader-1.dll`, whose HLSL frontend does not implement `Load4`, `Load`, or `InterlockedAdd` on `RWByteAddressBuffer`; the shaders fail with `E5005`, host ray tracing is turned off, and lighting is degraded.
+
+Drop a native 64-bit Microsoft `d3dcompiler_47.dll` into `bin/` next to `larp.exe`:
+
+```bash
+# From a mounted Windows install or the Windows SDK (x64 build; not SysWOW64):
+cp "/mnt/windows/Program Files (x86)/Windows Kits/10/bin/<version>/x64/d3dcompiler_47.dll" bin/
+# or:
+cp /mnt/windows/Windows/System32/D3DCompiler_47.dll bin/d3dcompiler_47.dll
+```
+
+`launch-linux.sh` picks it up from `bin/`, from the directory containing `larp.exe`, or from the path in `D3DCOMPILER_47=...`, and installs it into the prefix's `system32`. The existing `d3dcompiler_47=n,b` override then loads the native DLL ahead of Wine's builtin. If no native DLL is found, the launcher warns that host ray tracing will be disabled.
 
 ### AMD RADV `vkd3d-proton` Patches
 
