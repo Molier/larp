@@ -91,7 +91,7 @@ For AMD GPUs on Mesa RADV, apply the two patches in `patches/` to `vkd3d-proton`
 | `DUALSENSE_RUMBLE` (`LARP_DUALSENSE_RUMBLE`) | `1` | Set `0` to disable HID motor rumble (pure 4-ch USB haptics) |
 | `HAPTICS_GAIN_DB` (`LARP_HAPTICS_GAIN_DB`) | `8.0` | DualSense 4-ch USB audio haptics gain in dB |
 | `SPEAKER` (`LARP_SPEAKER`) | `1` | Controller-speaker sounds (phone, GPS, cop radio, some mini-games) play on the DualSense speaker over USB instead of the TV; set `0` to keep them on the TV |
-| `SPEAKER_GAIN_DB` (`LARP_SPEAKER_GAIN_DB`) | `10.0` | DualSense speaker gain in dB on top of the title's mix |
+| `SPEAKER_GAIN_DB` (`LARP_SPEAKER_GAIN_DB`) | `settings.ini` (`10`) | DualSense speaker gain in dB on top of the title's mix (also "Controller speaker volume" in the F10 menu, `speaker_gain` in `settings.ini`, changed while the game runs; the variable wins over both) |
 | `SPEAKER_SCANNER` (`LARP_SPEAKER_SCANNER`) | `0` | Set `1` to also play the cop scanner on the DualSense speaker (the TV keeps it) |
 | `DUALSENSE_ICONS_PATH` (`LARP_DUALSENSE_ICONS_PATH`) | `data/dualsense-icons` | Folder containing `platform.ttpf` and `platform_ps5.input_icons.gfx` |
 | `PHONE_PHOTO_BACK` (`LARP_PHONE_PHOTO_BACK`) | `1` | Set `0` to disable 960x536 phone-camera GPU->CPU readback |

@@ -103,6 +103,9 @@ static SPEAKER_DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gains, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0);
+/// The settings gave the speaker's gain ([`ask_speaker_gain`]): the install
+/// leaves it.
+static SPEAKER_GAIN_ASKED: AtomicBool = AtomicBool::new(false);
 /// Whether route 6 is patched to reach `Pad`, and whether the scanner buses
 /// are copied to the speaker too.
 static SPEAKER_ON: AtomicBool = AtomicBool::new(false);
@@ -474,9 +477,11 @@ pub unsafe fn install(hash_known: bool, base: usize, size: usize) {
         });
         let gain = pad_audio::gain(sony_pad::env_var("HAPTICS_GAIN_DB").as_deref(), DEFAULT_HAPTICS_GAIN_DB);
         GAIN.store(gain.to_bits(), Ordering::Relaxed);
-        let speaker_gain =
-            pad_audio::gain(sony_pad::env_var("SPEAKER_GAIN_DB").as_deref(), DEFAULT_SPEAKER_GAIN_DB);
-        SPEAKER_GAIN.store(speaker_gain.to_bits(), Ordering::Relaxed);
+        if !SPEAKER_GAIN_ASKED.load(Ordering::Relaxed) {
+            let asked = pad_audio::gain(sony_pad::env_var("SPEAKER_GAIN_DB").as_deref(), DEFAULT_SPEAKER_GAIN_DB);
+            SPEAKER_GAIN.store(asked.to_bits(), Ordering::Relaxed);
+        }
+        let speaker_gain = f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed));
         TRAMPOLINE.store(page as usize, Ordering::Relaxed);
         IMAGE.store(base, Ordering::Relaxed);
 
@@ -517,6 +522,25 @@ pub unsafe fn install(hash_known: bool, base: usize, size: usize) {
             speaker_scanner = SCANNER_ON.load(Ordering::Relaxed),
             "haptics: hooked PadHaptics mixer for DualSense 4-ch USB audio actuators and speaker"
         );
+    }
+}
+
+/// Sets the gain of the controller-speaker sounds on the pad's speaker, in dB
+/// on top of the title's mix (`None`: the default). The next mixed frame
+/// plays with it, so the settings menu changes it while the title runs.
+pub fn ask_speaker_gain(db: Option<f32>) {
+    let db = db.filter(|db| db.is_finite()).unwrap_or(DEFAULT_SPEAKER_GAIN_DB);
+    SPEAKER_GAIN.store(pad_audio::gain_of(db).to_bits(), Ordering::Relaxed);
+    SPEAKER_GAIN_ASKED.store(true, Ordering::Relaxed);
+}
+
+/// A line for the settings menu when the speaker is not played on; empty
+/// while it is.
+pub fn speaker_status() -> String {
+    if SPEAKER_ON.load(Ordering::Relaxed) {
+        String::new()
+    } else {
+        "the controller's speaker is not played on: it needs a DualSense on USB, and LARP_SPEAKER=0 turns it off".to_owned()
     }
 }
 

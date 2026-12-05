@@ -52,6 +52,10 @@ pub enum Target {
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
+    /// The gain of the controller-speaker sounds on a DualSense's speaker,
+    /// in dB on top of the title's mix (`larp_loader::haptics`
+    /// `ask_speaker_gain`).
+    SpeakerGain,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -74,6 +78,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::Language => Some("auto"),
+            Target::SpeakerGain => Some("10 dB"),
         }
     }
 
@@ -90,7 +95,8 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::Language => false,
+            | Target::Language
+            | Target::SpeakerGain => false,
         }
     }
 }
@@ -460,6 +466,27 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
         env: None,
+    },
+    Setting {
+        key: "speaker_gain",
+        page: Page::Picture,
+        label: "Controller speaker volume",
+        about: "How loud the controller-speaker sounds (phone, GPS, radio) play on a DualSense's speaker: a gain in dB on top of the title's own volume. A DualSense on USB.",
+        target: Target::SpeakerGain,
+        choices: &[
+            c("0 dB", 0.0),
+            c("4 dB", 4.0),
+            c("8 dB", 8.0),
+            c("10 dB", 10.0),
+            c("12 dB", 12.0),
+            c("14 dB", 14.0),
+            c("16 dB", 16.0),
+            c("18 dB", 18.0),
+            c("20 dB", 20.0),
+            c("24 dB", 24.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_SPEAKER_GAIN_DB"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

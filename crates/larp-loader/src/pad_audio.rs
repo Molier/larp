@@ -71,6 +71,11 @@ pub(crate) fn gain(value: Option<&str>, default: f32) -> f32 {
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|db| db.is_finite())
         .unwrap_or(default);
+    gain_of(db)
+}
+
+/// Linear gain for `db` dB.
+pub(crate) fn gain_of(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
