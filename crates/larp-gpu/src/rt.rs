@@ -708,7 +708,11 @@ const C_REFUSED: usize = 53;
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
-static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
+/// A from-scratch bottom-level build the title asked for, promoted to a refit
+/// (`LARP_RT_REUSE=1`, [`rt_reuse_enabled`]): the shape matched what already stood there and a
+/// periodic full rebuild ([`RT_REUSE_REFRESH_EVERY`]) was not due.
+const C_REUSE_PROMOTED: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
+static C: [AtomicU64; C_REUSE_PROMOTED + 1] = [const { AtomicU64::new(0) }; C_REUSE_PROMOTED + 1];
 
 /// Per program of the site table (`larp_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
@@ -850,6 +854,13 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// A bottom level's geometry shape ([`geometry_shape`]) at its last full build:
+    /// `LARP_RT_REUSE`'s match before a from-scratch build is promoted to a refit. 0 for a
+    /// top level, or a bottom level never full-built under this scheme.
+    shape: u64,
+    /// Refits since `shape`'s full build (0 at a full build, +1 at each refit of it):
+    /// `LARP_RT_REUSE`'s bound on a refit chain ([`RT_REUSE_REFRESH_EVERY`]).
+    age: u32,
 }
 
 impl Structure {
@@ -2275,6 +2286,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        // A copy or compaction of a structure keeps its shape and refit age (`LARP_RT_REUSE`):
+        // the geometry it was built from, and how far its refit chain has run, are unchanged by
+        // being cloned or compacted.
+        let (shape, age) = (from.shape, from.age);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2363,6 +2378,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                shape,
+                age,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -3128,13 +3145,31 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.shape, s.age));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
+            // `LARP_RT_REUSE`: a from-scratch bottom-level build the title's flags mark
+            // `ALLOW_UPDATE` (`0x1`) but did not ask `PERFORM_UPDATE` for, promoted to a refit
+            // when the standing structure is the same shape and its refit chain is not yet due
+            // a reset ([`RT_REUSE_REFRESH_EVERY`], [`rt_reuse_enabled`]).
+            let shape = (!job.top).then(|| geometry_shape(job));
+            if rt_reuse_enabled()
+                && !job.top
+                && !rehydrate
+                && flags & 0x20 == 0
+                && flags & 0x1 != 0
+                && mapped.as_ref().is_some_and(|s| !s.0 && s.1 && Some(s.6) == shape && s.7 < RT_REUSE_REFRESH_EVERY)
+            {
+                flags |= 0x20;
+                C[C_REUSE_PROMOTED].fetch_add(1, Ordering::Relaxed);
+            }
+            // Captured now: `mapped` is consumed below by `.filter` (D3D12 resource reuse)
+            // before the refit age bookkeeping further down needs it.
+            let mapped_age = mapped.as_ref().map(|s| s.7);
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
@@ -3257,6 +3292,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            // `LARP_RT_REUSE`'s bookkeeping: a top level carries no shape; a bottom level's
+            // shape is this build's (title-requested update, promoted refit, or a full build
+            // all compute the same geometry's shape above) and its age is one more refit since
+            // the last full build, or 0 at a full build (including a rehydrate, which is
+            // always full: [`rehydrated`] clears `PERFORM_UPDATE`).
+            let (shape_final, age_final) = if job.top {
+                (0u64, 0u32)
+            } else if updating {
+                (shape.unwrap_or(0), mapped_age.unwrap_or(0).saturating_add(1))
+            } else {
+                (shape.unwrap_or(0), 0)
+            };
             put(
                 m,
                 job.dest,
@@ -3274,6 +3321,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    shape: shape_final,
+                    age: age_final,
                 },
             );
             descs.push((
@@ -3400,6 +3449,53 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// `LARP_RT_REUSE=1` (or `on`): a from-scratch bottom-level build the title's own flags mark
+/// `ALLOW_UPDATE` (D3D12 flag `0x1`) but not `PERFORM_UPDATE` (`0x20`) is promoted to a refit
+/// when the standing structure at the same destination has the same shape
+/// ([`geometry_shape`]) and a periodic full rebuild is not yet due ([`RT_REUSE_REFRESH_EVERY`]).
+/// Plan and evidence: `docs/private` scratch `larp-gpu2/PLAN.md`. Off by default until proven
+/// on Bosie.
+///
+/// A refit (D3D12's `PERFORM_UPDATE`) always re-derives the structure's bounds from this call's
+/// current geometry (only vertex positions, index data and transforms may legally differ from
+/// the build it refits); this is never less correct than the full build it replaces for the
+/// same shape, only possibly a looser tree between periodic rebuilds -- which is why the shape
+/// must match exactly (geometry count, vertex/index formats and counts, transform presence)
+/// and the chain is capped.
+fn rt_reuse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_REUSE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
+}
+
+/// A refit chain of a bottom level under `LARP_RT_REUSE` runs at most this many frames before a
+/// full rebuild resets it (bounds how far its tree may loosen without ever being re-partitioned
+/// from scratch; about 4 seconds at 60 fps).
+const RT_REUSE_REFRESH_EVERY: u32 = 240;
+
+/// The shape of a bottom level's geometry for `LARP_RT_REUSE`'s match: not its addresses (which
+/// a refit is exactly for) but what D3D12 requires unchanged between a build and its updates
+/// (geometry count and, per geometry, its type, flags, vertex format and count, the vertex
+/// stride, the index format and count, and whether it carries a transform). Two jobs of the
+/// same mesh drawn the same way hash equal; a LOD swap or a different geometry count does not.
+fn geometry_shape(job: &Job) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    job.geometries.len().hash(&mut h);
+    for g in &job.geometries {
+        g.Type.0.hash(&mut h);
+        g.Flags.0.hash(&mut h);
+        // SAFETY: the layer makes only triangle geometry descriptions ([`geometry`]).
+        let t = unsafe { g.Anonymous.Triangles };
+        t.VertexFormat.0.hash(&mut h);
+        t.VertexCount.hash(&mut h);
+        t.VertexBuffer.StrideInBytes.hash(&mut h);
+        t.IndexFormat.0.hash(&mut h);
+        t.IndexCount.hash(&mut h);
+        (t.Transform3x4 != 0).hash(&mut h);
+    }
+    h.finish()
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
