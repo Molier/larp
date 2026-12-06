@@ -6122,9 +6122,12 @@ impl State {
     ///
     /// Some: the draw is the title's HDR output pass, and the colour without
     /// the interface is to be drawn after it ([`State::hudless_redraw`]):
-    /// the presented target and the interface layer it reads, as the title
-    /// cleared it.
-    fn before_shown_target(&self, list: &HostList, triangle: bool) -> Option<(This, This, crate::hudless::Cleared)> {
+    /// the presented target and either an interface layer as the title
+    /// cleared it, or (this title: [`crate::hudless::HdrPlan::Scene`]) the
+    /// HDR scene texture, to be swapped for a snapshot taken before the
+    /// title's interface compositor drew into it directly
+    /// ([`crate::hudless::before_scene_hud_draw`]).
+    fn before_shown_target(&self, list: &HostList, triangle: bool) -> Option<(This, crate::hudless::HdrPlan)> {
         if self.depth != 0 {
             return None;
         }
@@ -6160,18 +6163,37 @@ impl State {
         // in, if there is no separate interface layer below. Every draw
         // traced into that texture this frame is dumped now, the frame
         // boundary for `crate::hudless::trace_record`'s buffer.
-        if let Some(scene) = self.table_textures(p).into_iter().find_map(|(_, t)| {
+        let scene = self.table_textures(p).into_iter().find_map(|(_, t)| {
             let (r, tex) = t?;
             if r as usize == target {
                 return None;
             }
             // SAFETY: a live resource.
-            (unsafe { tex.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some(r as usize)
-        }) {
-            crate::hudless::trace_dump(target, scene);
+            (unsafe { tex.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some(r)
+        });
+        if let Some(scene) = scene {
+            crate::hudless::trace_dump(target, scene as usize);
         }
-        let (layer, cleared) = self.hdr_output_layer(p, target as This)?;
-        Some((target as This, layer, cleared))
+        if let Some((layer, cleared)) = self.hdr_output_layer(p, target as This) {
+            return Some((target as This, crate::hudless::HdrPlan::Layer(layer, cleared)));
+        }
+        // No separate interface layer (this title): the HUD is already
+        // inside the scene texture itself. `scene` is where
+        // `before_scene_hud_draw` would have taken its snapshot.
+        scene.map(|scene| (target as This, crate::hudless::HdrPlan::Scene(scene)))
+    }
+
+    /// Before a draw into one colour target, no depth: if the HDR capture is
+    /// on, tells `crate::hudless::before_scene_hud_draw` so it can snapshot
+    /// the target when this is the title's interface compositor drawing
+    /// into the HDR scene texture directly. Cheap no-op otherwise.
+    fn before_scene_hud(&self, list: &HostList, triangle: bool) {
+        if self.depth != 0 || !crate::hudless::hdr_wanted() {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else { return };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        crate::hudless::before_scene_hud_draw(list, target as This, p, triangle);
     }
 
     /// Records this draw for [`crate::hudless::trace_dump`]
@@ -6329,14 +6351,16 @@ impl State {
     }
 
     /// After the title's HDR output pass (`count` vertices, as it was
-    /// drawn): the same draw into a texture of ours with the interface layer
-    /// as the title cleared it, the colour without the interface
-    /// (`crate::hudless`), then the title's targets set again.
+    /// drawn): the same draw into a texture of ours, either with the
+    /// interface layer as the title cleared it, or (this title) with the
+    /// HDR scene texture swapped for the snapshot taken before the
+    /// interface compositor drew into it directly; the colour without the
+    /// interface (`crate::hudless`), then the title's targets set again.
     #[allow(clippy::too_many_arguments)]
     fn hudless_redraw(
         &mut self,
         list: &HostList,
-        (target, layer, cleared): (This, This, crate::hudless::Cleared),
+        (target, plan): (This, crate::hudless::HdrPlan),
         count: u32,
         instances: u32,
         from: u32,
@@ -6353,16 +6377,41 @@ impl State {
                 crate::resource::host_resource(target).map(|t| unsafe { t.GetDesc() }.Format)
             });
         let Some(format) = format else { return };
-        let Some(redraw) = crate::hudless::hdr_begin(list, target, format, layer, cleared) else {
-            return;
+        let rtv = match plan {
+            crate::hudless::HdrPlan::Layer(layer, cleared) => {
+                let Some(redraw) = crate::hudless::hdr_begin(list, target, format, layer, cleared) else {
+                    return;
+                };
+                let rtv = redraw.rtv;
+                // SAFETY: an open list with the title's pass state still
+                // set; our texture in the target state, of the presented
+                // texture's size.
+                unsafe {
+                    list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                    list.list.DrawInstanced(count, instances, from, first_instance);
+                }
+                crate::hudless::hdr_end(list, redraw);
+                rtv
+            }
+            crate::hudless::HdrPlan::Scene(scene) => {
+                let Some(redraw) = crate::hudless::hdr2_begin(list, target, format, scene) else {
+                    return;
+                };
+                let rtv = redraw.rtv;
+                // SAFETY: as above; the HDR scene texture swapped for the
+                // snapshot from before the interface compositor by
+                // `crate::hudless::hdr2_begin`, the same root arguments
+                // (the same descriptor) still bound from the title's own
+                // draw of this pass just above.
+                unsafe {
+                    list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                    list.list.DrawInstanced(count, instances, from, first_instance);
+                }
+                crate::hudless::hdr2_end(list, redraw);
+                rtv
+            }
         };
-        // SAFETY: an open list with the title's pass state still set; our
-        // texture in the target state, of the presented texture's size.
-        unsafe {
-            list.list.OMSetRenderTargets(1, Some(&redraw.rtv), false, None);
-            list.list.DrawInstanced(count, instances, from, first_instance);
-        }
-        crate::hudless::hdr_end(list, redraw);
+        let _ = rtv;
         self.targets_viewed(list);
     }
 
@@ -6384,6 +6433,9 @@ impl State {
         } else {
             None
         };
+        if crate::hudless::hdr_wanted() {
+            self.before_scene_hud(list, vertices == 3 && instances == 1);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
