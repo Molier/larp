@@ -20,7 +20,7 @@
 //! The base is the first plane, except under an HDR output mode with two
 //! planes: there `frame_end` gives the interface first (sRGB, 8 bits) and
 //! the scene second (HDR10 colour space, 10 bits), and the scene is the
-//! base, the interface blended over it (`queue::base_plane`).
+//! base, the interface blended over it (`queue::plane_order`).
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture, and the order under an HDR output mode, where `frame_end`

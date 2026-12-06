@@ -760,9 +760,6 @@ pub(crate) struct Plane {
     rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
-/// The colour space a plane in HDR10 has: PQ over BT.2020
-/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
-const HDR10_COLOUR_SPACE: u32 = 12;
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -969,30 +966,8 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// The plane the others are laid over: the first in the HDR10 colour space
-/// that has a resource, else the first plane.
-///
-/// Under its HDR output mode with an interface plane of its own (which a
-/// custom output size brings, through the legacy 4K interface flag), the
-/// title gives the interface first (sRGB, 8 bits) and its scene second
-/// (HDR10, 10 bits), and the console's display lays the interface over the
-/// scene. Taken as the base, the interface would set the swap chain's
-/// format (8 bits, so HDR10 never on) and the opaque scene would cover it.
-/// Otherwise (SDR, where the scene comes first, or a first plane in the
-/// HDR10 colour space) the first plane stays the base.
-fn base_plane(planes: &[Plane]) -> usize {
-    planes
-        .iter()
-        .position(|plane| {
-            plane.colour_space == HDR10_COLOUR_SPACE
-                && plane.count > 0
-                && !plane.resources.is_null()
-        })
-        .unwrap_or(0)
-}
-
 /// Shows the planes' first resources in our window, the others laid over
-/// the base plane ([`base_plane`], `crate::planes`).
+/// the first ([`plane_order`], `crate::planes`).
 ///
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
@@ -1285,48 +1260,6 @@ mod tests {
             colour_space,
             rest: [0; 7],
         }
-    }
-
-    #[test]
-    fn the_first_plane_is_the_base_in_sdr() {
-        let resource: This = std::ptr::null();
-        // The scene, then the interface: both sRGB.
-        assert_eq!(
-            base_plane(&[plane(SRGB, &resource), plane(SRGB, &resource)]),
-            0
-        );
-        assert_eq!(base_plane(&[plane(SRGB, &resource)]), 0);
-    }
-
-    #[test]
-    fn the_hdr10_scene_is_the_base_when_the_interface_comes_first() {
-        let resource: This = std::ptr::null();
-        let planes = [plane(SRGB, &resource), plane(HDR10_COLOUR_SPACE, &resource)];
-        assert_eq!(base_plane(&planes), 1);
-    }
-
-    #[test]
-    fn an_hdr10_scene_given_first_stays_the_base() {
-        let resource: This = std::ptr::null();
-        let planes = [plane(HDR10_COLOUR_SPACE, &resource), plane(SRGB, &resource)];
-        assert_eq!(base_plane(&planes), 0);
-        assert_eq!(base_plane(&[plane(HDR10_COLOUR_SPACE, &resource)]), 0);
-    }
-
-    #[test]
-    fn an_hdr10_plane_without_a_resource_is_not_the_base() {
-        let resource: This = std::ptr::null();
-        let mut empty = plane(HDR10_COLOUR_SPACE, &resource);
-        empty.count = 0;
-        assert_eq!(base_plane(&[plane(SRGB, &resource), empty]), 0);
-        let mut unlisted = plane(HDR10_COLOUR_SPACE, &resource);
-        unlisted.resources = std::ptr::null();
-        assert_eq!(base_plane(&[plane(SRGB, &resource), unlisted]), 0);
-    }
-
-    #[test]
-    fn no_plane_gives_the_first() {
-        assert_eq!(base_plane(&[]), 0);
     }
 
     /// Suspend and resume answer where the title calls them in newer
