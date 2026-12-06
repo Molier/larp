@@ -13,3 +13,21 @@ deps/
 shader-replace/
 *.log
 .DS_Store
+
+# Prevent accidental commits of game, Windows, driver, or local runtime files
+*.exe
+*.dll
+*.rpf
+*.xvd
+*.dxil
+*.cab
+*.msi
+.xwin-cache/
+linux.env
+*.local.env
+
+# Local devenv / direnv state
+.devenv*
+.direnv/
+devenv.local.nix
+devenv.local.yaml

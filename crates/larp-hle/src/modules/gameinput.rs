@@ -37,6 +37,19 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// Stops rumble and releases DualSense adaptive trigger resistance on all open
+/// PlayStation pads before process exit (#875).
+pub fn stop_playstation_rumble() -> bool {
+    #[cfg(windows)]
+    {
+        playstation::stop_rumble()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
 /// any of the four slots right now. Asked once at start for the prompt style:
 /// an empty slot can take up to ~67 ms to answer.
@@ -423,8 +436,9 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let anything = !keys.is_empty() || pad_pressed;
-    menu::input(held, anything)
+    menu::input_with_keys(held, anything, &raw_vks)
 }
 
 #[repr(C)]

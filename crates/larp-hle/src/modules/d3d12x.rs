@@ -34,10 +34,11 @@ fn host_gpu_failed(what: &str) -> ! {
 }
 
 /// Keeps the host's translations of the title's shaders in `dir` (a
-/// folder of the cache) across runs, and its compiled pipelines beside it
-/// (`pipelines`).
-pub fn use_shader_cache(dir: std::path::PathBuf) {
-    larp_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+/// folder of the cache) across runs, and its compiled pipelines in
+/// `pipelines` (beside it, `<cache>/pipelines`, unless the user names
+/// another folder: `LARP_PIPELINE_CACHE_DIR`).
+pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {
+    larp_gpu::pipeline::use_pipeline_cache(pipelines);
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 
@@ -86,3 +87,6 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+
+/// Computes the experimental title-side HUD dimensions selected in settings.
+pub use larp_gpu::hud_layout::{enable_live, selected_edges, selected_virtual_size, set_active_virtual_size};

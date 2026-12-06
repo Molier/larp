@@ -14,3 +14,6 @@ pub mod policy;
 
 pub use config::Config;
 pub use policy::{PolicyError, check_outside_repo, ensure_outside_repo};
+
+/// Native ultrawide output selected and verified by the runner before GPU startup.
+pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
