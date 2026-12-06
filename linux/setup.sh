@@ -113,7 +113,11 @@ fi
 if [[ "${#missing_tools[@]}" -gt 0 ]]; then
   larp_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
   printf 'error: missing required runtime tool(s): %s\n' "${missing_tools[*]}" >&2
-  printf 'Install them with your package manager or run: nix develop "path:%s"\n' "$REPO_ROOT" >&2
+  if [[ -f "$REPO_ROOT/flake.nix" ]]; then
+    printf 'Install them with your package manager or run: nix develop "%s"\n' "$REPO_ROOT" >&2
+  else
+    printf 'Install them with your package manager.\n' >&2
+  fi
   exit 1
 fi
 

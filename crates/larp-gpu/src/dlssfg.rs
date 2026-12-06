@@ -1,10 +1,10 @@
 //! Frame generation between the title's presented frames, by one of two
 //! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
 //! generation ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! the title's (none, or one to five: 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to five, FSR one); off until
 //! asked. Unless one is named, DLSS generates where NGX offers frame
 //! generation, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -104,8 +104,8 @@ use crate::object::This;
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate).
+const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -174,8 +174,10 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 /// 4 DittoSR, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
-/// [`prepare`]'s findings by generator: the most frames it generates to one
-/// of the title's, or why it is not there.
+/// [`prepare`]'s findings by generator: the raw hardware/driver most frames
+/// each generates to one of the title's, or why it is not there.
+/// (`crate::mfg::effective_max_generated` is applied dynamically so late
+/// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
 static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
@@ -204,7 +206,11 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
-    OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+    let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))?;
+    Ok(match generator {
+        Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
+        _ => raw,
+    })
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
@@ -292,6 +298,12 @@ pub fn status() -> String {
         said.push(' ');
         said.push_str(&larp_core::i18n::format("status.fg_most", &[&(most + 1)]));
     }
+    if generator == Generator::Dlss
+        && let Some(note) = crate::mfg::status_note()
+    {
+        said.push(' ');
+        said.push_str(&note);
+    }
     said
 }
 
@@ -312,8 +324,8 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
-    match OFFERED[generator.index()].get() {
-        Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
+    match offered_by(generator) {
+        Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
     }
 }
@@ -367,14 +379,13 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
     for generator in Generator::ALL {
-        let found = OFFERED[generator.index()]
-            .get_or_init(|| match generator {
-                Generator::Dlss => available_dlss(),
-                Generator::Fsr => available_fsr(),
-                Generator::Mvfg => available_mvfg(),
-                Generator::Ditto => available_ditto(),
-            })
-            .clone();
+        let _ = OFFERED[generator.index()].get_or_init(|| match generator {
+            Generator::Dlss => available_dlss(),
+            Generator::Fsr => available_fsr(),
+            Generator::Mvfg => available_mvfg(),
+            Generator::Ditto => available_ditto(),
+        });
+        let found = offered_by(generator);
         let name = generator.name();
         lines.push(match found {
             Ok(most) => format!(
@@ -440,6 +451,7 @@ fn available_dlss() -> Result<u32, String> {
     if let Some(note) = count_note(most, crate::dlss::model_folder().is_some(), dlssg_version) {
         tracing::info!("{note}");
     }
+    crate::mfg::try_unlock_loaded_providers();
     Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
 }
 
@@ -1626,9 +1638,11 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"DLSSG.InternalWidth", render[0]);
     map.set_u32(c"DLSSG.InternalHeight", render[1]);
     map.set_u32(c"DLSSG.DynamicResolution", 0);
+    crate::mfg::try_unlock_loaded_providers();
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
+    crate::mfg::try_unlock_loaded_providers();
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
@@ -2567,7 +2581,7 @@ pub(crate) fn report(frames: f64) {
 
 
 /// The frames asked to be generated to each of the title's (0 off, up to
-/// three), for Streamline's frame generation (`crate::slfg`), which says
+/// five), for Streamline's frame generation (`crate::slfg`), which says
 /// itself what the card gives.
 pub(crate) fn asked_count() -> u32 {
     asked()

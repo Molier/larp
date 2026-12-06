@@ -79,9 +79,13 @@ if [[ "${#missing_tools[@]}" -gt 0 ]]; then
     larp_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
   fi
   printf 'error: missing required build tool(s): %s\n\n' "${missing_tools[*]}" >&2
-  cat >&2 <<EOF
-Install them or enter the Nix development shell:
-  NixOS / Nix:   nix develop "path:$REPO_ROOT"
+  if [[ -f "$REPO_ROOT/flake.nix" ]]; then
+    printf 'Install them or enter the Nix development shell:\n' >&2
+    printf '  NixOS / Nix:   nix develop "%s"\n' "$REPO_ROOT" >&2
+  else
+    printf 'Install them:\n' >&2
+  fi
+  cat >&2 <<'EOF'
   Arch Linux:    pacman -S clang lld llvm cargo-xwin directx-shader-compiler
   Fedora:        dnf install clang lld llvm cargo-xwin directx-shader-compiler
   Debian/Ubuntu: apt install clang lld llvm   # plus cargo install cargo-xwin and DXC release binary

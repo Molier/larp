@@ -30,7 +30,7 @@ Choose whichever workflow you prefer:
 
 - **`devenv`**: run `devenv shell` in the repository root, or invoke the bundled commands (`larp-build`, `larp-setup`, `larp-run`, `larp-check`).
 - **`direnv`**: run `direnv allow` once so entering the repository directory loads `devenv` automatically (falling back to `use flake` when `devenv` is not installed).
-- **`nix develop` / scripts directly**: the scripts under `linux/` automatically enter `nix develop` when `nix` is installed and any tool is missing (set `LARP_NO_NIX_AUTO=1` to disable).
+- **`nix develop` / scripts directly**: the scripts under `linux/` automatically enter `nix develop` when `nix` is installed, the checkout has a `flake.nix` and any tool is missing (set `LARP_NO_NIX_AUTO=1` to disable). They keep a copy of `flake.nix` and `flake.lock` in `nix-flake/<hash>/` under the cache directory (`LARP_LINUX_CACHE`; by default `~/.cache/larp`, or `$LARP_HOME/cache` when `LARP_HOME` is set) and start the shell from that copy.
 
 ### Arch / Fedora / Debian & Ubuntu
 

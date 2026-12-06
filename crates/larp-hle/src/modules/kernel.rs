@@ -238,6 +238,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     larp_loader::sony_pad::shutdown();
+    super::gameinput::shutdown();
     host::exit(code)
 }
 
@@ -245,6 +246,7 @@ pub extern "C" fn exit(code: i32) -> ! {
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title: aborts");
     larp_loader::sony_pad::shutdown();
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -253,6 +255,7 @@ pub extern "C" fn abort() -> ! {
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title: calls terminate");
     larp_loader::sony_pad::shutdown();
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -323,6 +326,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         larp_loader::sony_pad::shutdown();
+        super::gameinput::shutdown();
     }
     host::terminate_process(process, code)
 }

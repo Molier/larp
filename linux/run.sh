@@ -108,7 +108,11 @@ fi
 if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
   larp_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
   printf 'error: umu-run is required to launch larp under Proton.\n' >&2
-  printf 'Install umu-launcher or run: nix develop "path:%s"\n' "$REPO_ROOT" >&2
+  if [[ -f "$REPO_ROOT/flake.nix" ]]; then
+    printf 'Install umu-launcher or run: nix develop "%s"\n' "$REPO_ROOT" >&2
+  else
+    printf 'Install umu-launcher.\n' >&2
+  fi
   exit 1
 fi
 

@@ -1,3 +1,6 @@
+# The linux/ scripts evaluate this flake from a copy that holds only the files in
+# LARP_NIX_FLAKE_FILES (linux/common.sh): add any other file read here to that
+# list, and do not use `self` or a directory of the checkout.
 {
   description = "Self-contained Linux build and Proton/Wine runtime environment for larp";
 

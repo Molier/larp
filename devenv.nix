@@ -33,7 +33,8 @@
       description = "Lint Linux scripts and print local setup status";
       exec = ''
         bash -n "$DEVENV_ROOT"/linux/*.sh
-        shellcheck -s bash "$DEVENV_ROOT"/linux/*.sh
+        shellcheck -s bash "$DEVENV_ROOT"/linux/*.sh "$DEVENV_ROOT"/linux/tests/*.sh
+        "$DEVENV_ROOT/linux/tests/reexec-in-nix.sh"
         "$DEVENV_ROOT/linux/setup.sh" --check
       '';
     };

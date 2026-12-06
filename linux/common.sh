@@ -41,8 +41,10 @@ larp_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
-larp_load_config() {
-  local repo_root="$1"
+# Sources linux.env (variables already set in the environment keep their
+# values), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE where they are still
+# unset. One function, so that a `declare` in linux.env reaches the defaults.
+larp_load_dirs() {
   local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
   local -a saved_names=()
   local -A saved_vals=()
@@ -79,6 +81,11 @@ larp_load_config() {
     LARP_LINUX_DATA="${LARP_LINUX_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/larp}"
     LARP_LINUX_CACHE="${LARP_LINUX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/larp}"
   fi
+}
+
+larp_load_config() {
+  local repo_root="$1"
+  larp_load_dirs
 
   if larp_is_inside_repo "$LARP_LINUX_DATA" "$repo_root"; then
     printf 'error: LARP_LINUX_DATA (%s) must be outside the larp repo (%s) because of .larp-root.\n' "$LARP_LINUX_DATA" "$repo_root" >&2
@@ -290,6 +297,53 @@ larp_collect_pv_paths() {
   printf '%s\n' "${filtered[*]:-}"
 }
 
+# The cache directory larp_load_config settles on, without its checks. A script
+# that has not loaded the configuration (build.sh) gets it from a subshell, so
+# that nothing from linux.env reaches its environment.
+larp_cache_dir() {
+  if [[ -n "${LARP_LINUX_CACHE:-}" ]]; then
+    printf '%s\n' "$LARP_LINUX_CACHE"
+  else
+    (larp_load_dirs >/dev/null && printf '%s\n' "$LARP_LINUX_CACHE")
+  fi
+}
+
+# Every file of the checkout that flake.nix reads, itself included. All of
+# them sit in the root of the checkout.
+LARP_NIX_FLAKE_FILES=(flake.nix flake.lock)
+
+# Percent-encodes a path for use in a `path:` flake reference, which is a URL:
+# a space, `#`, `?` or `%` in it would otherwise be misread or rejected.
+larp_url_encode_path() {
+  local LC_ALL=C s="$1" out="" c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      [A-Za-z0-9/._~-]) out+="$c" ;;
+      *)
+        printf -v c '%%%02X' "'$c"
+        out+="$c"
+        ;;
+    esac
+  done
+  printf '%s\n' "$out"
+}
+
+# Re-runs the calling script inside the flake's dev shell. Returns 1 when that
+# cannot be done, so that the caller reports the missing tools itself.
+#
+# Nix copies the whole directory of a `path:` flake into the store, one copy
+# per state of the tree: target/, .git and anything untracked, so each change
+# leaves a new copy behind. So the dev shell is evaluated from a copy of
+# LARP_NIX_FLAKE_FILES alone, in <cache dir>/nix-flake/<hash of those files>.
+#
+# A copy is filled in a staging.* directory beside it and renamed into place,
+# and the scripts do not write to it again, so those started together or from
+# checkouts with other flakes never see a half-written or foreign one. Nix
+# does write to it once when the checkout has no flake.lock: the lock it
+# resolves goes into the copy, not the checkout. Copies of earlier flakes, and
+# the staging.* directory of a run killed while filling one, are left behind
+# (about 2 KiB each).
 larp_reexec_in_nix() {
   local repo_root="$1"
   local script_path="$2"
@@ -300,6 +354,44 @@ larp_reexec_in_nix() {
   if ! command -v nix >/dev/null 2>&1; then
     return 1
   fi
+  # Release folders ship the scripts without the flake.
+  if [[ ! -f "$repo_root/flake.nix" ]]; then
+    return 1
+  fi
+
+  local base sums key flake_dir staging file
+  local -a files=()
+  for file in "${LARP_NIX_FLAKE_FILES[@]}"; do
+    if [[ -f "$repo_root/$file" ]]; then
+      files+=("$file")
+    fi
+  done
+  if [[ "${#files[@]}" -eq 0 ]] || ! sums="$(cd "$repo_root" && sha256sum "${files[@]}")"; then
+    printf 'warning: cannot hash the flake files in %s; not entering nix develop.\n' "$repo_root" >&2
+    return 1
+  fi
+  key="$(sha256sum <<< "$sums")" || return 1
+  key="${key:0:16}"
+  [[ "${#key}" -eq 16 ]] || return 1
+
+  base="$(larp_cache_dir "$repo_root")/nix-flake" || return 1
+  mkdir -p "$base" || return 1
+  # Nix refuses a flake directory that is a symlink.
+  base="$(cd "$base" && pwd -P)" || return 1
+  flake_dir="$base/$key"
+  if [[ ! -d "$flake_dir" ]]; then
+    staging="$(mktemp -d "$base/staging.XXXXXX")" || return 1
+    for file in "${files[@]}"; do
+      if ! cp "$repo_root/$file" "$staging/$file"; then
+        rm -rf "$staging"
+        return 1
+      fi
+    done
+    # Fails when another script got there first; its copy is the same.
+    mv -T "$staging" "$flake_dir" 2>/dev/null || rm -rf "$staging"
+    [[ -d "$flake_dir" ]] || return 1
+  fi
+
   export LARP_IN_NIX_SHELL=1
-  exec nix develop "path:$repo_root" -c "$script_path" "$@"
+  exec nix develop "path:$(larp_url_encode_path "$flake_dir")" -c "$script_path" "$@"
 }
