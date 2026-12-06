@@ -384,6 +384,124 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
 /// HDR session's log as the only pipeline drawing there).
 pub(crate) const HDR_OUTPUT: [&str; 2] = ["8652ce3974dde3c4", "76cf21306691cd0c"];
 
+// ---------------------------------------------------------------------------
+// LARP_TRACE_HDR_UI: every draw into the HDR output pass's scene texture.
+//
+// Under HDR10 output the scene texture the HDR output pass reads (an
+// R11G11B10 target, by `before_shown_target`'s log) already has the title's
+// interface composited into it: no separate 8-bit RGBA interface layer is
+// read by the pass itself ([`crate::draw::State::hdr_output_layer`] declines
+// for that reason). To find which draw does the compositing, every draw of
+// the frame into one colour target is kept (pipeline/shader hashes, blend
+// state, viewport, the views it reads, recording order); when the HDR output
+// pass is drawn, the ones that share its scene input's address are logged in
+// order, so the alpha-blended, after-tonemap one(s) - the HUD/subtitle draws
+// - stand out. One dump every `LARP_TRACE_HDR_UI` frames (default 120 with
+// `=1`; any other integer sets the count; unset/`0`/`off` disables).
+// ---------------------------------------------------------------------------
+
+/// A draw of the frame into one colour target, kept for [`trace_dump`] while
+/// [`trace_wanted`].
+pub(crate) struct TraceDraw {
+    pub(crate) order: u64,
+    pub(crate) target: usize,
+    pub(crate) pipeline: String,
+    pub(crate) hashes: Vec<String>,
+    pub(crate) triangle: bool,
+    pub(crate) blend: String,
+    pub(crate) viewport: String,
+    pub(crate) inputs: Vec<String>,
+}
+
+static TRACE_BUF: Mutex<Vec<TraceDraw>> = Mutex::new(Vec::new());
+static TRACE_ORDER: AtomicU64 = AtomicU64::new(0);
+static TRACE_DUMPS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_TRACE_HDR_UI`: `0`/`off`/`false`/`no`/unset disables; `1` enables
+/// with a dump every 120 frames; any other positive integer sets that
+/// count. Independent of [`wanted`] and [`hdr_wanted`]: it traces draws
+/// whether or not frame generation is on, so the HUD compositor can be
+/// found with frame generation off too.
+pub(crate) fn trace_wanted() -> Option<u64> {
+    static EVERY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = match std::env::var("LARP_TRACE_HDR_UI").map(|v| v.trim().to_ascii_lowercase()) {
+            Ok(v) if matches!(v.as_str(), "0" | "off" | "false" | "no" | "") => None,
+            Ok(v) if v == "1" => Some(120),
+            Ok(v) => v.parse::<u64>().ok().filter(|n| *n > 0),
+            Err(_) => None,
+        };
+        if let Some(every) = every {
+            tracing::info!(every, "hudless: LARP_TRACE_HDR_UI on, tracing draws into the HDR output pass's scene texture");
+        }
+        every
+    })
+}
+
+/// Records one draw of the frame into `target` alone (no depth, one colour
+/// target), for [`trace_dump`]. Cheap no-op unless [`trace_wanted`].
+pub(crate) fn trace_record(
+    target: usize,
+    pipeline: &str,
+    hashes: Vec<String>,
+    triangle: bool,
+    blend: String,
+    viewport: String,
+    inputs: Vec<String>,
+) {
+    if trace_wanted().is_none() {
+        return;
+    }
+    let order = TRACE_ORDER.fetch_add(1, Ordering::Relaxed);
+    let mut buf = lock(&TRACE_BUF);
+    if buf.len() >= 4096 {
+        buf.remove(0);
+    }
+    buf.push(TraceDraw {
+        order,
+        target,
+        pipeline: pipeline.to_owned(),
+        hashes,
+        triangle,
+        blend,
+        viewport,
+        inputs,
+    });
+}
+
+/// At the HDR output pass's draw into presented texture `shown`, reading
+/// scene texture `scene`: every [`trace_record`]ed draw of the frame into
+/// `scene`, in recording order, then the buffer is cleared for the next
+/// frame (the pass is drawn once a frame, so this is the frame boundary).
+/// Logged every `N` frames ([`trace_wanted`]); a no-op otherwise.
+pub(crate) fn trace_dump(shown: usize, scene: usize) {
+    let Some(every) = trace_wanted() else { return };
+    let mut buf = lock(&TRACE_BUF);
+    let matches: Vec<&TraceDraw> = buf.iter().filter(|d| d.target == scene).collect();
+    let n = TRACE_DUMPS.fetch_add(1, Ordering::Relaxed);
+    if n % every == 0 {
+        tracing::info!(
+            shown = format_args!("{shown:#x}"),
+            scene = format_args!("{scene:#x}"),
+            draws = matches.len(),
+            "LARP_TRACE_HDR_UI: draws into the HDR output pass's scene texture this frame, in order"
+        );
+        for d in &matches {
+            tracing::info!(
+                order = d.order,
+                pipeline = %d.pipeline,
+                hashes = ?d.hashes,
+                triangle = d.triangle,
+                blend = %d.blend,
+                viewport = %d.viewport,
+                inputs = ?d.inputs,
+                "LARP_TRACE_HDR_UI: draw into the scene texture"
+            );
+        }
+    }
+    buf.clear();
+}
+
 /// What [`before_target_draw`] saw.
 pub(crate) enum Seen {
     /// No draw into a texture the title presents.
