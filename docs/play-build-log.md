@@ -343,3 +343,8 @@ See the latest run below this line once added (filled in after staging if Bosie 
 ## 2026-12-07 13:3x — play-next 5bc771e (installed for play)
 - Base: 58c4400 (PR #1232 present queue). Added b1cd097: empty the kept-mips cache at the title's frame reset (mips::frame_reset from dlss::resetting), so a renderer rebuild (upscaler mode / motion blur change) has headroom. Fixes the 12-07 overshoot (16.4–17.5 GB of a 16.3 GB budget at each rebuild, then stuck at 14 fps, 100% busy). Notes: ~/.hermes/cache/scratch/larp-reset-vram/NOTES.md.
 - Not benchmarked. Staging: bosie:/mnt/games/larp/staging/play-next-5bc771e/
+
+## 2026-12-07 14:55 — play-next e095555 (installed, launched)
+- Base: 5bc771e. Added 91f772d (Gemini Neon): HDR hudless capture (9131240) fixed. Causes found: the pre-interface scene snapshot was read with no copy barrier, and on ~45% of frames the HDR output pass was recorded on another worker list before the interface draw (snapshot missing or from the previous frame); the 4-slot hudless ring was not leased while FSR FG read it and `presented()` took the oldest untagged entry; the PQ hudless was handed to the HDR bridge undecoded. Now: frame-tagged entries (a frame without a same-frame capture gets none), 6-slot leased ring, PQ->scRGB decode, a 60 s counter line.
+- Why: Oscar saw frames out of order with FSR FG 2x; LARP_FG_HUDLESS_HDR=0 cured it by eye (14:13 run), so 9131240 was the cause.
+- Menu screen log: tagged=3600 mismatched=0 snap_missing=0. In-world not yet checked. Override file kept as ab/next.env.hudless-off.
