@@ -104,18 +104,18 @@ mod hdr_tests {
                 .powf(1.0 / 0.1593017578)
                 * (10000.0 / 80.0)
         }
-        fn interface_pq_blend(shown: f32, bare: f32, gen: f32) -> (f32, f32) {
+        fn interface_pq_blend(shown: f32, bare: f32, generated: f32) -> (f32, f32) {
             let s_lin = pq_decode(shown);
             let b_lin = pq_decode(bare);
             let d = (s_lin - b_lin).abs();
             let scale = 1.0_f32.max(s_lin.max(b_lin));
             let w = ((d / scale) * 64.0).clamp(0.0, 1.0);
             if w > 0.0 {
-                let g_lin = pq_decode(gen);
+                let g_lin = pq_decode(generated);
                 let out_pq = pq_encode(g_lin + (s_lin - g_lin) * w);
                 (w, out_pq)
             } else {
-                (w, gen)
+                (w, generated)
             }
         }
 
@@ -156,15 +156,15 @@ mod hdr_tests {
         assert!(pq_decode(1.5).is_finite());
 
         // Unchanged scene pixel (shown == bare) preserves generated frame.
-        let gen = pq_encode(1.0);
-        let (w_same, out_same) = interface_pq_blend(gen, gen, gen);
+        let generated = pq_encode(1.0);
+        let (w_same, out_same) = interface_pq_blend(generated, generated, generated);
         assert_eq!(w_same, 0.0);
-        assert_eq!(out_same, gen);
+        assert_eq!(out_same, generated);
 
         // Opaque HUD pixel over dark background replaces generated pixel in [0.0, 1.0] PQ units.
         let shown_hud = pq_encode(2.5);
         let bare_bg = pq_encode(0.25);
-        let (w_hud, out_hud) = interface_pq_blend(shown_hud, bare_bg, gen);
+        let (w_hud, out_hud) = interface_pq_blend(shown_hud, bare_bg, generated);
         assert_eq!(w_hud, 1.0);
         assert!((out_hud - shown_hud).abs() < 1e-5);
         assert!(out_hud > 0.5 && out_hud < 0.65);
