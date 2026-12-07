@@ -2,6 +2,45 @@
 
 One entry per staged build on `play-next`. Newest on top.
 
+## 2026-12-07 — 5ff32d4 (merge: upstream/linux-test, 35 commits)
+
+- **Base**: `play-next` `752c042` (our `d36073d`/`8040d9e`/`9d2396f` build) merged with
+  `upstream/linux-test` fast-forwarded to `dbba389` (upstream `main` `56e9807`), 35 commits
+  ahead of our prior base `7578ad3`. Merge commit `5ff32d4`.
+- **Notable upstream commits taken**: `3782be1` (fix approximate wave32
+  reflection/probe/shadow passes and Shade widening), `#1769` (lazy whole_blocks, flat
+  pdom, batched split_join shader perf), `#1679` (compact replacement lookup keys),
+  `#1640` (quad mask variant residency), `e6f4f6c` (revert the unnecessary automatic
+  `taa=0` override under DLSS/FSR/DittoSR, and its `LARP_KEEP_GAME_TAA` knob from our
+  `b76c36c`), `#1549` (DirectStorage worker fairness/RAM cap), `#1436` (3D thick mip-chain
+  tiling optimization), `#1683` (pager resting-block vector reuse), `#1585` (audio
+  XMA/DSP scratch-buffer reuse).
+- **Conflicts (3, all resolved by combining or taking upstream per instruction)**:
+  - `crates/larp-gpu/src/pipeline/make.rs` — our `keep_warmed()`
+    (`LARP_KEEP_PIPELINES`) resident check and upstream's new `keep_quad` (quad-mask
+    variant residency, `#1640`) both feed the same `keep_resident` decision; combined
+    with `||` so either keeps a pipeline resident. No functional overlap, just adjacent
+    lines.
+  - `crates/larp-hle/src/settings.rs` — upstream's `e6f4f6c` reverts our earlier
+    `b76c36c` (`LARP_KEEP_GAME_TAA`/automatic `taa=0` override under an external
+    upscaler): the title only ever instantiates one upscaler, so the override was a
+    no-op bypass. Took upstream's revert (dropped `keep_game_taa()`/
+    `effective_block_value()`/the two now-dead locals in `applying()`); kept our
+    unrelated HDR peak-brightness code (`HDR_FIELDS`/`put_title_peak`/`TITLE_PEAK`)
+    in the same function untouched.
+  - `docs/environment-variables.md` — dropped the `LARP_KEEP_GAME_TAA` row to match
+    the code revert; kept the unrelated `LARP_EVEN_PACING` row (ours, same conflict
+    hunk by proximity only).
+- **Build**: clean release build, 2m14s, no new warnings from the merge resolution
+  (2 pre-existing warnings ride in from upstream's own `bf53ca5`/fsr.rs code, untouched
+  by us). `cargo test -p larp-shader`: 36 passed, 0 failed, 4 ignored (benchmarks).
+- Tagged `play-20261207-5ff32d4`, staged `bosie:/mnt/games/larp/staging/play-next-5ff32d4/`.
+- **Bisect variant** `var-no1485` (temporary worktree/branch, not committed to
+  `play-next`): `5ff32d4` with PR #1485's `ddcf9ce` ("deduplicate and subsume redundant
+  global barriers per Barrier call") reverted — clean revert, no conflicts. Staged
+  `bosie:/mnt/games/larp/staging/var-no1485-5ff32d4/` for A/B barrier-dedup comparison;
+  worktree removed after staging.
+
 ## 2026-12-07 — 9d2396f (fix: mip-cache ceiling regression, stutter)
 
 - **Base**: `03c389f` (our `d36073d`-equivalent play build, see entry below) + `8040d9e`
