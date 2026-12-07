@@ -291,41 +291,63 @@ pub(crate) fn on() -> bool {
 
 /// Whether [`resetting`] waits for the GPU to go idle before the title's
 /// frame reset continues into its own burst of new render-target /
-/// upscaler-context allocations (fix for the VRAM overshoot below;
-/// `LARP_RESET_SETTLE=0` turns it off, for comparison). On by default: a
-/// frame reset is a loading moment, so one short stall there is cheap.
+/// upscaler-context allocations (`LARP_RESET_SETTLE=0`/`off`/`false`/`no`
+/// turns it off, for comparison). On by default: a frame reset is a loading
+/// moment, so one short stall there is cheap.
 fn reset_settle_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("LARP_RESET_SETTLE").as_deref(), Ok("0")))
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| reset_settle_for(std::env::var("LARP_RESET_SETTLE").ok().as_deref()))
+}
+
+/// [`reset_settle_on`] for the variable's value: on by default, off for
+/// `0`, `off`, `false`, or `no` (trimmed, ASCII case-insensitive).
+fn reset_settle_for(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        let v = v.trim();
+        !(v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no"))
+    })
+}
+
+/// Executes the frame-reset steps in order: empty the deferred caches (the
+/// slot-free log and the kept-mips store), optionally settle the GPU so
+/// in-flight work against old contexts/windows finishes before new
+/// allocations land, then publish the pending upscaler choice.
+fn run_reset(
+    settle_on: bool,
+    caches_reset: impl FnOnce(),
+    settle: impl FnOnce(),
+    take_asked: impl FnOnce(),
+) {
+    caches_reset();
+    if settle_on {
+        settle();
+    }
+    take_asked();
 }
 
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 ///
-/// Proven cause of the VRAM overshoot that follows a mid-game upscaler
-/// change (`~/.hermes/cache/scratch/larp-reset-vram/NOTES2.md`): the old
-/// FidelityFX/frame-generation runtime contexts and the previous frame's
-/// shadow windows are only let go once every host list that named them has
-/// actually run on the GPU (`crate::fsr::Runtime`'s `Drop`,
-/// `crate::shadow::let_go_idle`'s `Arc::strong_count(s) == 1` test); nothing
-/// here waited for that before the title's own reset went on to allocate
-/// the new render targets and upscaler/FG contexts, so for a few frames
-/// the old and new sets of resources are
-/// both resident and the card's use spikes over the DXGI budget. amdgpu
-/// then evicts hot buffers to GTT, and because use resettles right back
-/// near the target, RADV/vkd3d never get the headroom to place them back:
-/// GPU time per frame stays at 100+ ms until the title restarts.
+/// The old FidelityFX/frame-generation runtime contexts and the previous
+/// frame's shadow windows are only released once every host list that named
+/// them has finished on the GPU (`crate::fsr::Runtime`'s `Drop`,
+/// `crate::shadow::let_go_idle`'s `Arc::strong_count(s) == 1` check). Without
+/// waiting here, the title's reset allocates the new render targets and
+/// upscaler/FG contexts while the old ones are still resident, spiking card
+/// memory over the DXGI budget and pushing hot buffers out of VRAM.
 ///
-/// Fix: settle the GPU here (`crate::host::settle_for_suspend`, already
-/// used for the title's own queue suspends -- no new synchronisation is
-/// added), between the cache frees above and the title's own reset
-/// continuing below, so in-flight work against the old contexts and
-/// windows has actually finished -- and their VRAM is actually free --
-/// before the burst of new allocations lands on top of it.
+/// Safety: the sole caller is the title's `frame_reset_cb_output_render_size`
+/// detour (`apps/larp/src/hooks.rs` `reset_sizes`), invoked on the render
+/// thread at a loading/frame-reset boundary with the update thread stopped
+/// and no larp locks held (in particular not `host.submitted`). Reuses
+/// `crate::host::settle_for_suspend` (already called by `queue::suspend`),
+/// whose `relay_wait` cannot deadlock because `relay_worker` never takes
+/// `host.submitted`.
 pub fn resetting() {
     let before = crate::cardmem::figures();
-    crate::slotfree::frame_reset();
-    crate::mips::frame_reset();
     if let Some(f) = before {
         tracing::info!(
             budget_mb = f.budget >> 20,
@@ -333,20 +355,79 @@ pub fn resetting() {
             "upscaler: the title's frame reset begins"
         );
     }
-    if reset_settle_on() {
-        crate::host::settle_for_suspend();
-        if let Some(f) = crate::cardmem::figures() {
-            tracing::info!(used_mb = f.used >> 20, "upscaler: the GPU settled at the title's frame reset (LARP_RESET_SETTLE)");
+    run_reset(
+        reset_settle_on(),
+        || {
+            crate::slotfree::frame_reset();
+            crate::mips::frame_reset();
+        },
+        || {
+            let started = std::time::Instant::now();
+            crate::host::settle_for_suspend();
+            let settle_ms = started.elapsed().as_secs_f64() * 1e3;
+            match crate::cardmem::figures() {
+                Some(f) => tracing::info!(
+                    used_mb = f.used >> 20,
+                    settle_ms = format_args!("{settle_ms:.2}"),
+                    "upscaler: the GPU settled at the title's frame reset (LARP_RESET_SETTLE)"
+                ),
+                None => tracing::info!(
+                    settle_ms = format_args!("{settle_ms:.2}"),
+                    "upscaler: the GPU settled at the title's frame reset (LARP_RESET_SETTLE)"
+                ),
+            }
+        },
+        || {
+            let asked = asked_for();
+            let was = TAKEN.swap(asked, Relaxed);
+            if was != asked {
+                tracing::info!(
+                    upscaler = name(upscaler_of(asked)),
+                    scale = f32::from_bits(asked as u32),
+                    "upscaler: the settings' choice taken at the title's frame reset"
+                );
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod reset_settle_tests {
+    use super::{reset_settle_for, run_reset};
+
+    #[test]
+    fn reset_settle_defaults_on_and_honours_off_values() {
+        assert!(reset_settle_for(None));
+        for on in ["1", " 1 ", "on", "ON", "true", "yes", ""] {
+            assert!(reset_settle_for(Some(on)), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", " OFF ", "false", "False", "no", " NO "] {
+            assert!(!reset_settle_for(Some(off)), "{off:?}");
         }
     }
-    let asked = asked_for();
-    let was = TAKEN.swap(asked, Relaxed);
-    if was != asked {
-        tracing::info!(
-            upscaler = name(upscaler_of(asked)),
-            scale = f32::from_bits(asked as u32),
-            "upscaler: the settings' choice taken at the title's frame reset"
+
+    #[test]
+    fn reset_runs_settle_after_caches_and_before_taking_asked() {
+        let order = std::cell::RefCell::new(Vec::new());
+        run_reset(
+            true,
+            || order.borrow_mut().push("caches"),
+            || order.borrow_mut().push("settle"),
+            || order.borrow_mut().push("take_asked"),
         );
+        assert_eq!(*order.borrow(), ["caches", "settle", "take_asked"]);
+    }
+
+    #[test]
+    fn reset_skips_settle_and_preserves_order_when_disabled() {
+        let order = std::cell::RefCell::new(Vec::new());
+        run_reset(
+            false,
+            || order.borrow_mut().push("caches"),
+            || order.borrow_mut().push("settle"),
+            || order.borrow_mut().push("take_asked"),
+        );
+        assert_eq!(*order.borrow(), ["caches", "take_asked"]);
     }
 }
 
