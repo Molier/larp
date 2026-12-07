@@ -348,3 +348,13 @@ See the latest run below this line once added (filled in after staging if Bosie 
 - Base: 5bc771e. Added 91f772d (Gemini Neon): HDR hudless capture (9131240) fixed. Causes found: the pre-interface scene snapshot was read with no copy barrier, and on ~45% of frames the HDR output pass was recorded on another worker list before the interface draw (snapshot missing or from the previous frame); the 4-slot hudless ring was not leased while FSR FG read it and `presented()` took the oldest untagged entry; the PQ hudless was handed to the HDR bridge undecoded. Now: frame-tagged entries (a frame without a same-frame capture gets none), 6-slot leased ring, PQ->scRGB decode, a 60 s counter line.
 - Why: Oscar saw frames out of order with FSR FG 2x; LARP_FG_HUDLESS_HDR=0 cured it by eye (14:13 run), so 9131240 was the cause.
 - Menu screen log: tagged=3600 mismatched=0 snap_missing=0. In-world not yet checked. Override file kept as ab/next.env.hudless-off.
+
+## 2026-12-07 15:39 — play-next 55d4573 (installed, launched)
+- Base 35a2594. Reverted all our HDR hudless work (9b5f634, 42d21f9, 9131240, Neon 91f772d/e095555) and PR #1232 present queue.
+- Merged open upstream PRs (by Gemini Neon, conflicts in ~/.hermes/cache/scratch/larp-neon-fg/REPORT.md "Upstream HDR FG stack"):
+  #2294 kavin2003 HDR10 hudless via display-output replay; #1601 Zeref PQ flags + PASS 7 interface repaint; #2318 EuanFH PQ display
+  luminance range + FFX version negotiation (+ LARP_FSR_FG_HDR_BRIDGE auto|0|1); #2061 SophieTheDoe UI/bars on generated frames
+  (LARP_FG_HUD_RECOMPOSITE=1 opt-in, extended to FSR); #2259 laranjeirajulianoo black phone photos on AMD; #2301 weidana678-star
+  dedicated high-priority present queue + GPU-done pacing (LARP_FG_PRESENT_QUEUE=0 off). #2301's base also brought newer upstream main.
+- Why: Oscar: FSR FG out-of-order frames (our 9131240), then UI flicker (Neon's fix refused 65% of frames); issue #2280/#1948 match.
+- Log at start: "present queue: dedicated direct queue made ... priority=high", FSR FG 2x present_queue=true. Not yet checked in world.
