@@ -38,7 +38,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -54,10 +56,53 @@ const NO_SWAP_CHAIN: u32 = 1 << 3;
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
-const HEADERS_VERSION: u32 = (4 << 22) | 2;
+const HEADERS_VERSION: u32 = make_version(4, 0, 2);
+
+/// `FFX_FRAMEGENERATION_MAKE_VERSION`.
+const fn make_version(major: u32, minor: u32, patch: u32) -> u32 {
+    (major << 22) | (minor << 12) | patch
+}
+
+/// The version to name in `ffxCreateContextDescFrameGenerationVersion`: our
+/// headers' version, or the version the runtime will run if that is older.
+///
+/// The runtime runs the newest frame generation it offers (the first of
+/// [`ffx::versions`], named like `4.0.1 *`). A provider older than our
+/// headers refuses a context that names the newer version with
+/// `FFX_API_RETURN_ERROR_PARAMETER`: under Proton, GE-Proton's FSR 4 driver
+/// shim (`amdxcffx64`) offers frame generation 4.0.1 while these headers are
+/// 4.0.2, and every context was refused. 4.0.2 changed no description used
+/// here (SDK 2.4.0: "refactoring and stability improvements"), so naming the
+/// runtime's own version is safe. DittoSR answers no version query and keeps
+/// our headers' version.
+fn header_version(library: ffx::Library) -> u32 {
+    if library != ffx::Library::Amd {
+        return HEADERS_VERSION;
+    }
+    let runs = ffx::versions(library, ffx::CREATE_FRAMEGENERATION).into_iter().next().map(|(_, name)| name);
+    let Some(parsed) = runs.as_deref().and_then(parse_version) else { return HEADERS_VERSION };
+    parsed.min(HEADERS_VERSION)
+}
+
+/// `"4.0.1 *"` (or `"4.0.1"`) as [`make_version`] packs it.
+fn parse_version(name: &str) -> Option<u32> {
+    let mut parts = name.split_whitespace().next()?.split('.').map(|p| p.parse::<u32>().ok());
+    let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0));
+    (major < 1024 && minor < 1024 && patch < 4096).then(|| make_version(major, minor, patch))
+}
+
+#[test]
+fn versions_are_named_as_the_runtime_names_them() {
+    assert_eq!(HEADERS_VERSION, (4 << 22) | 2);
+    assert_eq!(parse_version("4.0.1 *"), Some(make_version(4, 0, 1)));
+    assert_eq!(parse_version("3.1.6"), Some(make_version(3, 1, 6)));
+    assert_eq!(parse_version("?"), None);
+    assert!(parse_version("4.0.1 *").unwrap() < HEADERS_VERSION);
+}
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -165,7 +210,7 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
-        (hdr(picture), HIGH_DYNAMIC_RANGE),
+        (transfer(picture) != TRANSFER_SRGB, HIGH_DYNAMIC_RANGE),
     ] {
         if on {
             flags |= flag;
@@ -174,11 +219,42 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
-fn hdr(picture: DXGI_FORMAT) -> bool {
-    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+/// The picture's transfer function, as the runtime names it.
+///
+/// A half-float picture is linear scRGB: the swap chain's colour space is
+/// left at DXGI's default for it. A 10-bit picture is HDR10 (PQ, BT.2020)
+/// while `LARP_HDR=1` has the swap chain presenting in
+/// `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020` ([`crate::hdr`]), and sRGB
+/// otherwise. Treating an HDR10 picture as sRGB left the context without
+/// `FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE` and the generation
+/// blending PQ-encoded values as if they were sRGB.
+fn transfer(picture: DXGI_FORMAT) -> u32 {
+    if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        TRANSFER_SCRGB
+    } else if (picture == DXGI_FORMAT_R10G10B10A2_UNORM || picture == DXGI_FORMAT_R10G10B10A2_TYPELESS)
+        && crate::hdr::hdr_active()
+    {
+        TRANSFER_PQ
+    } else {
+        TRANSFER_SRGB
+    }
+}
+
+/// The `minMaxLuminance` the generation is given for `transfer`, in nits.
+fn luminance(transfer: u32) -> [f32; 2] {
+    match transfer {
+        // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values as
+        // they are in the runtime's linear colour.
+        TRANSFER_SCRGB => [0.0, 80.0],
+        // PQ: the display's range, as DXGI reports it to the title
+        // (`crate::hdr::display_info`); HDR10's usual 0.01 to 1000 if it
+        // reported none.
+        TRANSFER_PQ => crate::hdr::display_info()
+            .map(|[min, max, _]| [min, max])
+            .filter(|[min, max]| *max > *min && *max > 0.0)
+            .unwrap_or([0.01, 1000.0]),
+        _ => [0.0, 0.0],
+    }
 }
 
 /// A frame generation context of the runtime's.
@@ -265,8 +341,16 @@ impl Context {
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
+        let named = header_version(library);
+        if named != HEADERS_VERSION {
+            tracing::info!(
+                named = format_args!("{}.{}.{}", named >> 22, (named >> 12) & 0x3ff, named & 0xfff),
+                headers = "4.0.2",
+                "FSR frame generation: the runtime's version is older than our headers; the context names the runtime's"
+            );
+        }
         let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
+            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: named };
         let mut desc = CreateDesc {
             header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
             flags,
@@ -355,7 +439,7 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        let transfer = transfer(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -363,10 +447,8 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            transfer,
+            luminance: luminance(transfer),
             rect,
             frame,
         };
