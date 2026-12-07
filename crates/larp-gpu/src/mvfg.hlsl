@@ -9,7 +9,8 @@
 // passes: 1 prep (B's motion dilated by nearest depth), 0 clear (keys and level 0, before each generated frame),
 // 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
 // 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
-// 7 the title's interface put back over a frame generated from pictures without it (crate::mvfg::interface).
+// 7 the title's interface put back over a frame generated from pictures without it (crate::mvfg::interface);
+// 8 exact Pass 1 interface layer composited over a generated frame (crate::mvfg::interface_layer).
 
 cbuffer Constants : register(b0)
 {
@@ -521,6 +522,70 @@ bool near_edge(bool inA_, int2 q, float zP)
         }
         else
             outImg[p] = lerp(outImg[p], shown, w);
+    }
+}
+#elif PASS == 8 // ---------------- exact interface layer over a generated frame ----------------
+// (crate::mvfg::interface_layer) frameA: the title's picture (with UI), frameB: the title's HUD-less picture
+// (without UI), depthB (t2): Pass 1's exact premultiplied interface texture (e.g. R8G8B8A8_UNORM), outImg (u9):
+// generated frame built from HUD-less pictures. Uses the captured layer's exact alpha and colour rather than
+// estimating a mask from abs(shown - bare).
+float3 srgb_to_linear(float3 c)
+{
+    const float3 s = saturate(c);
+    const float3 lo = s / 12.92;
+    const float3 hi = pow(max((s + 0.055) / 1.055, 0.0), 2.4);
+    return float3(
+        s.r <= 0.04045 ? lo.r : hi.r,
+        s.g <= 0.04045 ? lo.g : hi.g,
+        s.b <= 0.04045 ? lo.b : hi.b);
+}
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(id.xy);
+    if (p.x >= int(osz.x) || p.y >= int(osz.y))
+        return;
+    const float4 ui = (rsz.x == osz.x && rsz.y == osz.y)
+        ? depthB.Load(int3(p, 0))
+        : depthB.SampleLevel(linearClamp, (float2(p) + 0.5) / float2(osz), 0.0);
+    const float a = saturate(ui.a);
+    const float ui_max = max(ui.r, max(ui.g, ui.b));
+    if (a <= 0.0 && ui_max <= 0.0)
+        return;
+    const float4 shown = frameA.Load(int3(p, 0));
+    if (a >= (254.5 / 255.0))
+    {
+        outImg[p] = shown;
+        return;
+    }
+    const float3 bare = frameB.Load(int3(p, 0)).rgb;
+    const float4 gen = outImg[p];
+    const bool is_pq = (flags & F_PQ) != 0u;
+    const bool is_hdr = (flags & F_HDR) != 0u;
+    const float inv_a = 1.0 - a;
+    if (is_pq || is_hdr)
+    {
+        const float3 s_lin = is_pq ? pq_decode(shown.rgb) : shown.rgb;
+        const float3 b_lin = is_pq ? pq_decode(bare) : bare;
+        const float3 g_lin = is_pq ? pq_decode(gen.rgb) : gen.rgb;
+        float3 u_lin = max(s_lin - inv_a * b_lin, 0.0);
+        // Upper-bound recovered UI emission by what `ui.rgb` can physically emit (strictly 0 for black
+        // shadows/outlines, and tight for dark translucent panels) so ACES highlight rolloff nonlinearity
+        // on `bare` cannot leak bright background ghosts into semi-transparent UI.
+        const float eff_a = max(a, ui_max);
+        const float3 lin709 = srgb_to_linear(saturate(ui.rgb / max(eff_a, 1e-4))) * eff_a;
+        const float3 lin2020 = float3(
+            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b);
+        const float3 u_cap = (is_pq ? lin2020 : lin709) * nearp;
+        u_lin = min(u_lin, u_cap);
+        const float3 out_lin = u_lin + inv_a * g_lin;
+        outImg[p] = float4(is_pq ? pq_encode(out_lin) : out_lin, lerp(gen.a, shown.a, a));
+    }
+    else
+    {
+        const float3 u = ui_max <= 0.0 ? float3(0.0, 0.0, 0.0) : max(shown.rgb - inv_a * bare, 0.0);
+        outImg[p] = float4(saturate(u + inv_a * gen.rgb), lerp(gen.a, shown.a, a));
     }
 }
 #endif

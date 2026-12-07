@@ -56,7 +56,8 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+const INTERFACE_LAYER: usize = 8;
+const PASSES: usize = 9;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -127,7 +128,13 @@ mod hdr_tests {
 
         // Shader source invariants: PASS == 7 operates on [0.0, 1.0] PQ directly (no 255.0 scale).
         assert_eq!(INTERFACE, 7);
-        let pass7 = SOURCE.split("#elif PASS == 7").nth(1).expect("PASS == 7 section present");
+        let pass7 = SOURCE
+            .split("#elif PASS == 7")
+            .nth(1)
+            .expect("PASS == 7 section present")
+            .split("#elif PASS == 8")
+            .next()
+            .expect("PASS == 7 bounded before PASS == 8");
         let pass7_code: String = pass7
             .lines()
             .map(|line| line.split("//").next().unwrap_or(""))
@@ -176,6 +183,72 @@ mod hdr_tests {
         assert!(w_bright > 0.0 && w_bright < 0.25);
         let expected_lin = 10.0 + (50.0 - 10.0) * w_bright;
         assert!((pq_decode(out_bright) - expected_lin).abs() < 0.05);
+    }
+
+    #[test]
+    fn interface_layer_pass8_compiles_and_preserves_exact_alpha_and_aces_cap() {
+        fn pq_encode(lin: f32) -> f32 {
+            let y = (lin * (80.0 / 10000.0)).clamp(0.0, 1.0).powf(0.1593017578);
+            ((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y)).powf(78.84375)
+        }
+        fn pq_decode(e: f32) -> f32 {
+            let p = e.clamp(0.0, 1.0).powf(1.0 / 78.84375);
+            ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p).max(1e-6))
+                .powf(1.0 / 0.1593017578)
+                * (10000.0 / 80.0)
+        }
+        fn srgb_to_linear(c: f32) -> f32 {
+            let s = c.clamp(0.0, 1.0);
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        }
+        fn pass8_pq(shown: f32, bare: f32, generated: f32, ui_c: f32, ui_a: f32, cap_scrgb: f32) -> f32 {
+            let a = ui_a.clamp(0.0, 1.0);
+            if a <= 0.0 && ui_c <= 0.0 {
+                return generated;
+            }
+            if a >= 254.5 / 255.0 {
+                return shown;
+            }
+            let inv_a = 1.0 - a;
+            let (s_lin, b_lin, g_lin) = (pq_decode(shown), pq_decode(bare), pq_decode(generated));
+            let eff_a = a.max(ui_c);
+            let u_cap = srgb_to_linear((ui_c / eff_a.max(1e-4)).clamp(0.0, 1.0)) * eff_a * cap_scrgb;
+            let u_lin = (s_lin - inv_a * b_lin).max(0.0).min(u_cap);
+            pq_encode(u_lin + inv_a * g_lin)
+        }
+
+        assert_eq!(INTERFACE_LAYER, 8);
+        assert_eq!(PASSES, 9);
+        assert_eq!(write_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), DXGI_FORMAT_R8G8B8A8_UNORM);
+        let pass8 = SOURCE.split("#elif PASS == 8").nth(1).expect("PASS == 8 section present");
+        assert!(pass8.contains("srgb_to_linear"));
+        assert!(pass8.contains("depthB.Load"));
+        assert!(pass8.contains("depthB.SampleLevel"));
+        assert!(pass8.contains("254.5 / 255.0"));
+
+        let source = format!("#define PASS {INTERFACE_LAYER}\n{SOURCE}");
+        crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .unwrap_or_else(|e| panic!("mvfg PASS={INTERFACE_LAYER} failed to compile: {e}"));
+
+        let cap = 609.0 / 80.0;
+        // 1. Empty UI leaves generated pixel untouched.
+        let g = pq_encode(1.5);
+        assert_eq!(pass8_pq(pq_encode(3.0), pq_encode(0.5), g, 0.0, 0.0, cap), g);
+        // 2. Opaque white text over identical white sky (shown == bare): PASS 7 failed here;
+        //    PASS 8 uses ui.a == 1 and returns `shown` bit-for-bit.
+        let white_pq = pq_encode(203.0 / 80.0);
+        assert_eq!(pass8_pq(white_pq, white_pq, pq_encode(0.2), 1.0, 1.0, cap), white_pq);
+        // 3. Pure black drop shadow (ui_c == 0, a == 0.5) over ACES-compressed 3000-nit sun:
+        //    u_cap == 0 prevents ACES nonlinearity from ghosting into the shadow.
+        let out_shadow = pass8_pq(pq_encode(920.0 / 80.0), pq_encode(1000.0 / 80.0), pq_encode(0.5), 0.0, 0.5, cap);
+        assert!((pq_decode(out_shadow) - 0.25).abs() < 1e-3);
+        // 4. Translucent UI over moving midtone recovers exact title emission + (1 - a) * g.
+        let u_true = 1.25;
+        let out_mid = pass8_pq(pq_encode(u_true + 0.5 * 1.0), pq_encode(1.0), pq_encode(0.2), 0.5, 0.5, cap);
+        assert!((pq_decode(out_mid) - (u_true + 0.5 * 0.2)).abs() < 1e-2);
+        // 5. Additive glow (a == 0, ui_c > 0) adds recovered UI onto generated background.
+        let out_add = pass8_pq(pq_encode(1.0 + 0.8), pq_encode(1.0), pq_encode(0.3), 0.5, 0.0, cap);
+        assert!((pq_decode(out_add) - (0.8 + 0.3)).abs() < 1e-2);
     }
 }
 
@@ -783,6 +856,110 @@ pub(crate) fn interface(
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pipelines[INTERFACE]);
+        list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
+        for table in tables {
+            list.SetComputeRootDescriptorTable(1, table);
+            list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        }
+        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+    }
+    Ok(())
+}
+
+/// Records on `list` Pass 1's exact captured interface layer (`ui_layer`, in
+/// `NON_PIXEL_SHADER_RESOURCE`) composited over `outputs`, frames generated from
+/// HUD-less pictures (`PASS == 8`). `picture` (with UI) and `hudless` (without UI)
+/// match `size` and `format` in `NON_PIXEL_SHADER_RESOURCE`; `outputs` are in
+/// `UNORDERED_ACCESS`; each resource is left in its entry state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interface_layer(
+    list: &ID3D12GraphicsCommandList,
+    picture: &ID3D12Resource,
+    hudless: &ID3D12Resource,
+    ui_layer: &crate::hudless::UiLayer,
+    outputs: &[ID3D12Resource],
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    max_ui_nits: f32,
+) -> Result<(), String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    let device = &host.device;
+    let shared = shared(device)?;
+    // SAFETY: live resources.
+    let (a, b) = unsafe { (picture.GetDesc(), hudless.GetDesc()) };
+    if (a.Width, a.Height) != (b.Width, b.Height) || read_format(a.Format) != read_format(b.Format) {
+        return Err(format!(
+            "the picture ({}x{} format {}) and the one without the interface ({}x{} format {}) differ",
+            a.Width, a.Height, a.Format.0, b.Width, b.Height, b.Format.0
+        ));
+    }
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    let mut flags = 0;
+    if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        flags |= F_HDR;
+    } else if pq(format) {
+        flags |= F_PQ;
+    }
+    let constants = Constants {
+        rsz: ui_layer.size,
+        osz: size,
+        flags,
+        near: max_ui_nits.max(80.0) / 80.0,
+        ..Default::default()
+    };
+    let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
+    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: read_format(format),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    // Read `ui_layer` as non-sRGB normalized UNORM so `PASS == 8`'s `srgb_to_linear`
+    // cap operates directly on stored sRGB/UNORM values without double-decoding.
+    let ui_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: write_format(ui_layer.format),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: ui_layer.mapping.unwrap_or(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING),
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: write_format(format),
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    let mut tables = Vec::with_capacity(outputs.len());
+    for (k, output) in outputs.iter().enumerate() {
+        let slot = (first + k as u32) % TABLES * TABLE;
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+        // SAFETY: live resources and slots of our heap.
+        unsafe {
+            device.CreateShaderResourceView(picture, Some(&srv), cpu(0));
+            device.CreateShaderResourceView(hudless, Some(&srv), cpu(1));
+            device.CreateShaderResourceView(&*ui_layer.texture, Some(&ui_srv), cpu(2));
+            device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15));
+        }
+        tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+    }
+    let all_uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    };
+    // SAFETY: an open list; our heap, root signature and pipeline live for the run; tables written above;
+    // the caller's resources (`picture`, `hudless`, `ui_layer.texture`, `outputs`) stay live until the list runs.
+    unsafe {
+        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+        list.SetComputeRootSignature(&shared.root);
+        list.SetPipelineState(&shared.pipelines[INTERFACE_LAYER]);
         list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
         for table in tables {
             list.SetComputeRootDescriptorTable(1, table);

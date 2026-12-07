@@ -6316,7 +6316,19 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle, &self.scissors);
+        let ui_source = (p.hudless == crate::hudless::PipelineKind::HdrInterfaceComposite
+            && crate::hudless::ui_layer_wanted())
+            .then(|| {
+                let slot = crate::hudless::HDR_UI_TABLE_SLOT;
+                let &Root::Table(table) = self.roots_ref(false).get(usize::from(slot))? else {
+                    return None;
+                };
+                let handle = table.checked_add(crate::hudless::HDR_UI_TABLE_INDEX as u64 * 32)?;
+                let view = crate::descriptor::view(handle)?;
+                crate::descriptor::host::hdr_ui_source(&view)
+            })
+            .flatten();
+        crate::hudless::before_target_draw(list, target as This, p, triangle, &self.scissors, ui_source);
     }
 
     /// Right after an HDR10 display-output draw (`crate::hudless::HDR_DISPLAY_OUTPUT`)
