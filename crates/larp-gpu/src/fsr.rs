@@ -321,6 +321,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
+        card_used_mb = crate::cardmem::figures().map_or(0, |f| f.used >> 20),
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;

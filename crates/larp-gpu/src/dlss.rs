@@ -289,11 +289,56 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Whether [`resetting`] waits for the GPU to go idle before the title's
+/// frame reset continues into its own burst of new render-target /
+/// upscaler-context allocations (fix for the VRAM overshoot below;
+/// `LARP_RESET_SETTLE=0` turns it off, for comparison). On by default: a
+/// frame reset is a loading moment, so one short stall there is cheap.
+fn reset_settle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_RESET_SETTLE").as_deref(), Ok("0")))
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
+///
+/// Proven cause of the VRAM overshoot that follows a mid-game upscaler
+/// change (`~/.hermes/cache/scratch/larp-reset-vram/NOTES2.md`): the old
+/// FidelityFX/frame-generation runtime contexts and the previous frame's
+/// shadow windows are only let go once every host list that named them has
+/// actually run on the GPU (`crate::fsr::Runtime`'s `Drop`,
+/// `crate::shadow::let_go_idle`'s `Arc::strong_count(s) == 1` test); nothing
+/// here waited for that before the title's own reset went on to allocate
+/// the new render targets and upscaler/FG contexts, so for a few frames
+/// the old and new sets of resources are
+/// both resident and the card's use spikes over the DXGI budget. amdgpu
+/// then evicts hot buffers to GTT, and because use resettles right back
+/// near the target, RADV/vkd3d never get the headroom to place them back:
+/// GPU time per frame stays at 100+ ms until the title restarts.
+///
+/// Fix: settle the GPU here (`crate::host::settle_for_suspend`, already
+/// used for the title's own queue suspends -- no new synchronisation is
+/// added), between the cache frees above and the title's own reset
+/// continuing below, so in-flight work against the old contexts and
+/// windows has actually finished -- and their VRAM is actually free --
+/// before the burst of new allocations lands on top of it.
 pub fn resetting() {
+    let before = crate::cardmem::figures();
     crate::slotfree::frame_reset();
     crate::mips::frame_reset();
+    if let Some(f) = before {
+        tracing::info!(
+            budget_mb = f.budget >> 20,
+            used_mb = f.used >> 20,
+            "upscaler: the title's frame reset begins"
+        );
+    }
+    if reset_settle_on() {
+        crate::host::settle_for_suspend();
+        if let Some(f) = crate::cardmem::figures() {
+            tracing::info!(used_mb = f.used >> 20, "upscaler: the GPU settled at the title's frame reset (LARP_RESET_SETTLE)");
+        }
+    }
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -1284,7 +1329,16 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
-    tracing::debug!("upscaler: the title destroyed its FidelityFX context");
+    // The wrapper (and its `fsr::Context`'s `Arc<Runtime>` share) drops
+    // above, but the runtime's own GPU resources only actually free once
+    // every host list that named them has run (`fsr::Runtime`'s `Drop` is
+    // the last share's); at info level and with the card figures, so a
+    // reset's log can show how long after this line the used MB actually
+    // falls (proof for the VRAM-overshoot fix in `resetting`).
+    tracing::info!(
+        card_used_mb = crate::cardmem::figures().map_or(0, |f| f.used >> 20),
+        "upscaler: the title destroyed its FidelityFX context"
+    );
     FFX_OK
 }
 

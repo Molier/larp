@@ -1598,6 +1598,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 flags = format_args!("{:#x}", made.flags),
                 version = %context.provider,
                 card_memory_mb = context.memory / (1 << 20),
+                card_used_mb = crate::cardmem::figures().map_or(0, |f| f.used >> 20),
                 "{} frame generation: context made",
                 made.generator.name()
             );
