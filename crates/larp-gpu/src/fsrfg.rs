@@ -63,25 +63,31 @@ const fn make_version(major: u32, minor: u32, patch: u32) -> u32 {
     (major << 22) | (minor << 12) | patch
 }
 
-/// The version to name in `ffxCreateContextDescFrameGenerationVersion`: our
-/// headers' version, or the version the runtime will run if that is older.
+/// The version to name in `ffxCreateContextDescFrameGenerationVersion`: the
+/// newest frame generation the runtime offers that is not newer than our
+/// headers ([`negotiate`]).
 ///
-/// The runtime runs the newest frame generation it offers (the first of
-/// [`ffx::versions`], named like `4.0.1 *`). A provider older than our
-/// headers refuses a context that names the newer version with
+/// A provider refuses a context that names a version it does not offer, with
 /// `FFX_API_RETURN_ERROR_PARAMETER`: under Proton, GE-Proton's FSR 4 driver
 /// shim (`amdxcffx64`) offers frame generation 4.0.1 while these headers are
 /// 4.0.2, and every context was refused. 4.0.2 changed no description used
-/// here (SDK 2.4.0: "refactoring and stability improvements"), so naming the
-/// runtime's own version is safe. DittoSR answers no version query and keeps
+/// here (SDK 2.4.0: "refactoring and stability improvements"), so naming an
+/// older offered version is safe. DittoSR answers no version query and keeps
 /// our headers' version.
 fn header_version(library: ffx::Library) -> u32 {
     if library != ffx::Library::Amd {
         return HEADERS_VERSION;
     }
-    let runs = ffx::versions(library, ffx::CREATE_FRAMEGENERATION).into_iter().next().map(|(_, name)| name);
-    let Some(parsed) = runs.as_deref().and_then(parse_version) else { return HEADERS_VERSION };
-    parsed.min(HEADERS_VERSION)
+    let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
+    negotiate(offered.iter().map(|(_, name)| name.as_str()))
+}
+
+/// Of the runtime's offered versions (newest first, named like `4.0.1 *`),
+/// the first not newer than our headers. Our headers' version when none is:
+/// the query answered nothing usable, or offers only newer versions (nothing
+/// older to name; what was named before this negotiation).
+fn negotiate<'a>(offered: impl IntoIterator<Item = &'a str>) -> u32 {
+    offered.into_iter().filter_map(parse_version).find(|&v| v <= HEADERS_VERSION).unwrap_or(HEADERS_VERSION)
 }
 
 /// `"4.0.1 *"` (or `"4.0.1"`) as [`make_version`] packs it.
@@ -98,6 +104,23 @@ fn versions_are_named_as_the_runtime_names_them() {
     assert_eq!(parse_version("3.1.6"), Some(make_version(3, 1, 6)));
     assert_eq!(parse_version("?"), None);
     assert!(parse_version("4.0.1 *").unwrap() < HEADERS_VERSION);
+}
+
+#[test]
+fn the_newest_offered_version_not_newer_than_our_headers_is_named() {
+    let v = make_version;
+    // GE-Proton's FSR 4 driver shim: 4.0.1 only.
+    assert_eq!(negotiate(["4.0.1 *"]), v(4, 0, 1));
+    // A runtime with our headers' version, or newer and ours.
+    assert_eq!(negotiate(["4.0.2 *", "4.0.1"]), HEADERS_VERSION);
+    assert_eq!(negotiate(["5.0.0 *", "4.0.2", "4.0.1"]), HEADERS_VERSION);
+    // Newer versions offered, ours not: the newest older one, never one it does not offer.
+    assert_eq!(negotiate(["5.0.0 *", "4.0.1"]), v(4, 0, 1));
+    assert_eq!(negotiate(["5.0.0 *", "?", "3.1.6"]), v(3, 1, 6));
+    // Nothing usable, or only newer: our headers' version.
+    assert_eq!(negotiate([] as [&str; 0]), HEADERS_VERSION);
+    assert_eq!(negotiate(["?"]), HEADERS_VERSION);
+    assert_eq!(negotiate(["5.0.0 *"]), HEADERS_VERSION);
 }
 
 /// `FfxApiBackbufferTransferFunction`.
