@@ -9839,20 +9839,41 @@ impl Host {
         Ok(())
     }
 
-    /// Waits for all work already submitted to `present_queue` (bounded) before
-    /// `ResizeBuffers` or swap-chain teardown.
-    fn drain_present_queue(&self) {
-        let Some(pq) = &self.present_queue else { return };
-        let value = self.present_sync_sent.fetch_add(1, Ordering::AcqRel) + 1;
-        // SAFETY: valid queue and fence on this device.
-        if unsafe { pq.Signal(&self.present_sync_fence, value) }.is_err() {
-            return;
-        }
+    /// Waits for `present_sync_fence` to reach `value` (bounded to 2 s).
+    /// Returns `true` only when the GPU has actually reached `value` (`false`
+    /// on timeout or `u64::MAX` device removal).
+    fn wait_present_sync_fence(&self, value: u64) -> bool {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        // SAFETY: reading fence completion value.
-        while unsafe { self.present_sync_fence.GetCompletedValue() } < value && std::time::Instant::now() < until {
+        loop {
+            // SAFETY: reading fence completion value.
+            let done = unsafe { self.present_sync_fence.GetCompletedValue() };
+            if done == u64::MAX {
+                tracing::warn!(value, "present queue: fence reported device removed (u64::MAX)");
+                return false;
+            }
+            if done >= value {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                tracing::warn!(value, completed = done, "present queue: timed out waiting for fence");
+                return false;
+            }
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
+    }
+
+    /// Waits for all work already submitted to `present_queue` (bounded) before
+    /// `ResizeBuffers` or swap-chain teardown. Returns `true` only if the queue
+    /// is confirmed drained; callers must defer resize/teardown on `false`.
+    fn drain_present_queue(&self) -> bool {
+        let Some(pq) = &self.present_queue else { return true };
+        let value = self.present_sync_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: valid queue and fence on this device.
+        if let Err(e) = unsafe { pq.Signal(&self.present_sync_fence, value) } {
+            tracing::warn!(error = %e, value, "present queue: Signal failed while draining");
+            return false;
+        }
+        self.wait_present_sync_fence(value)
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -14429,9 +14450,18 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            let fg_drained = crate::dlssfg::before_resize();
             crate::slfg::resizing();
-            self.drain_present_queue();
+            let pq_drained = self.drain_present_queue();
+            if !fg_drained || !pq_drained {
+                tracing::warn!(
+                    fg_drained,
+                    pq_drained,
+                    frame,
+                    "swap chain: present queue did not drain; deferring swap-chain teardown"
+                );
+                return None;
+            }
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -14450,9 +14480,20 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            let fg_drained = crate::dlssfg::before_resize();
             crate::slfg::resizing();
-            self.drain_present_queue();
+            let pq_drained = self.drain_present_queue();
+            if !fg_drained || !pq_drained {
+                tracing::warn!(
+                    fg_drained,
+                    pq_drained,
+                    width,
+                    height,
+                    frame,
+                    "swap chain: present queue did not drain; deferring ResizeBuffers"
+                );
+                return None;
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -14502,6 +14543,10 @@ impl Host {
             let mut air = 0;
             let slot = if p.uses_present_queue && !read_now {
                 let finished = self.present_sync_fence.GetCompletedValue();
+                if finished == u64::MAX {
+                    tracing::warn!(frame, "present queue: fence reported device removed before non-FG present");
+                    return None;
+                }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -14593,29 +14638,62 @@ impl Host {
             {
                 // Execute the swap-chain backbuffer copy on `present_queue` (the
                 // queue that owns `swap_chain` — D3D12 forbids touching a swap
-                // chain's backbuffer on another queue, 0x887A002B).
+                // chain's backbuffer on another queue, 0x887A002B). Every sync
+                // HRESULT is checked; any failure aborts before `Present` so
+                // neither queue can race the other.
                 let v1 = self.present_sync_sent.fetch_add(1, Ordering::AcqRel) + 1;
-                let _ = self.queues[crate::queues::GRAPHICS].Signal(&self.present_sync_fence, v1);
-                let _ = pq.Wait(&self.present_sync_fence, v1);
-                if let Ok(cmd) = copy.list.cast::<ID3D12CommandList>() {
-                    pq.ExecuteCommandLists(&[Some(cmd)]);
-                }
+                let handoff_in: windows::core::Result<ID3D12CommandList> = (|| {
+                    self.queues[crate::queues::GRAPHICS].Signal(&self.present_sync_fence, v1)?;
+                    pq.Wait(&self.present_sync_fence, v1)?;
+                    copy.list.cast::<ID3D12CommandList>()
+                })();
+                let cmd = match handoff_in {
+                    Ok(cmd) => cmd,
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            frame,
+                            "present queue: non-FG GRAPHICS->present sync failed; skipping present"
+                        );
+                        if let Some(panel) = overlay {
+                            retire(panel);
+                        }
+                        return None;
+                    }
+                };
+                pq.ExecuteCommandLists(&[Some(cmd)]);
                 let v2 = self.present_sync_sent.fetch_add(1, Ordering::AcqRel) + 1;
-                let _ = pq.Signal(&self.present_sync_fence, v2);
+                if let Err(e) = pq.Signal(&self.present_sync_fence, v2) {
+                    tracing::warn!(error = %e, frame, "present queue: post-copy Signal failed; skipping present");
+                    if let Some(panel) = overlay {
+                        retire(panel);
+                    }
+                    return None;
+                }
                 if let Some(i) = slot {
                     p.ahead[i].1 = v2;
                 }
-                let _ = self.queues[crate::queues::GRAPHICS].Wait(&self.present_sync_fence, v2);
+                if let Err(e) = self.queues[crate::queues::GRAPHICS].Wait(&self.present_sync_fence, v2) {
+                    tracing::warn!(
+                        error = %e,
+                        frame,
+                        "present queue: GRAPHICS Wait(v2) failed; falling back to CPU fence wait"
+                    );
+                    if !self.wait_present_sync_fence(v2) {
+                        if let Some(panel) = overlay {
+                            retire(panel);
+                        }
+                        return None;
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::passrec::rows_sent(rows, 0);
                 if let Some(panel) = overlay {
                     retire(panel);
                 }
-                if slot.is_none() {
-                    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                    while self.present_sync_fence.GetCompletedValue() < v2 && std::time::Instant::now() < until {
-                        std::thread::sleep(std::time::Duration::from_micros(200));
-                    }
+                if slot.is_none() && !self.wait_present_sync_fence(v2) {
+                    tracing::warn!(frame, "present queue: readback sync did not complete; skipping present");
+                    return None;
                 }
                 if let Some((buffer, footprint)) = capture {
                     crate::capture::save_read_back(frame, &buffer, &footprint);

@@ -1399,6 +1399,9 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.gen_fence.GetCompletedValue() };
+        if finished == u64::MAX {
+            return false;
+        }
         self.gen_retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -1445,6 +1448,9 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.present_fence.GetCompletedValue() };
+        if finished == u64::MAX {
+            return false;
+        }
         self.present_retiring.retain(|(value, _)| *value > finished);
         self.land();
         let Some(index) = Self::acquire_list(host, &mut self.present_lists, finished) else {
@@ -1592,21 +1598,43 @@ impl Presenting {
     }
 
     /// Waits until both `gen_fence` and `present_fence` have finished all
-    /// submitted lists (bounded: a removed device never signals).
-    fn wait(&self) {
+    /// submitted lists (bounded to 2 s). Returns `true` only when both fences
+    /// actually reached their sent values (`false` on timeout or `u64::MAX`
+    /// device removal).
+    fn wait(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fences.
-        while (unsafe { self.gen_fence.GetCompletedValue() } < self.gen_sent
-            || unsafe { self.present_fence.GetCompletedValue() } < self.present_sent)
-            && Instant::now() < until
-        {
+        loop {
+            // SAFETY: our fences.
+            let gen_done = unsafe { self.gen_fence.GetCompletedValue() };
+            let pres_done = unsafe { self.present_fence.GetCompletedValue() };
+            if gen_done == u64::MAX || pres_done == u64::MAX {
+                return false;
+            }
+            if fence_reached(gen_done, self.gen_sent) && fence_reached(pres_done, self.present_sent) {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+
+    /// True if either FG fence reports D3D12 device removal (`u64::MAX`).
+    fn device_removed(&self) -> bool {
+        // SAFETY: reading fence completion values.
+        unsafe { self.gen_fence.GetCompletedValue() == u64::MAX || self.present_fence.GetCompletedValue() == u64::MAX }
     }
 
     /// Returns an idle `Pictures` slot matching `(size, format, count, over)`
     /// from the ring pool, or allocates a new slot if all existing ones are
     /// still in flight on `GRAPHICS`, in `frames`, or on `present_queue`.
+    ///
+    /// Concurrency invariant: every `Arc<Pictures>` clone (`pictures_pool`,
+    /// `frames`, `gen_retiring`, `present_retiring`, and local clones inside
+    /// `present()` / `pacer()`) is created, held, and dropped strictly while
+    /// holding the `PRESENTING` mutex (no clone crosses a lock release), so
+    /// `Arc::strong_count(p) == 1` cannot change outside `PRESENTING`.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         self.reclaim();
         let key = (size[0], size[1], format.0);
@@ -2162,22 +2190,28 @@ pub(crate) fn present(
         return false;
     }
     let generator = target.0;
-    // Cap queued title frames at 3 so CPU never runs far ahead of `pacer`.
-    let cap_until = Instant::now() + Duration::from_millis(120);
-    while presenting.as_ref().is_some_and(|p| p.frames.len() >= 3) && Instant::now() < cap_until {
-        let wait = cap_until.saturating_duration_since(Instant::now());
-        presenting = WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0;
-    }
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
-    if p.frames.len() >= 3
-        && let Some(oldest) = p.frames.pop_front()
-    {
-        p.finish_frame(host, oldest);
+    if p.device_removed() {
+        p.frames.clear();
+        p.last_gpu_ready = None;
+        p.anew = true;
+        p.earlier = None;
+        WAITING.notify_all();
+        return false;
+    }
+    // Cap queued title frames at 3 without blocking the title thread: if CPU
+    // runs 3 frames ahead (or a fence stalls), flush the oldest frame right
+    // away so `present()` can never stall behind `pacer()`.
+    while p.frames.len() >= 3 {
+        if let Some(oldest) = p.frames.pop_front() {
+            p.finish_frame(host, oldest);
+            WAITING.notify_all();
+        }
     }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
@@ -2487,9 +2521,10 @@ pub(crate) fn present(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// Returns `true` only if both FG fences actually drained.
+pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else { return true };
     for frame in p.frames.drain(..) {
         let skipped = if frame.started {
             frame.waiting.iter().filter(|(_, s)| matches!(s, Shown::Generated(_))).count() as u64
@@ -2503,8 +2538,15 @@ pub(crate) fn before_resize() {
     p.last_gpu_ready = None;
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    let drained = p.wait();
     WAITING.notify_all();
+    drained
+}
+
+/// True iff `completed` has reached `target` and is not D3D12's device-removed
+/// sentinel (`u64::MAX`).
+fn fence_reached(completed: u64, target: u64) -> bool {
+    completed != u64::MAX && completed >= target
 }
 
 /// Smooths a newly measured GPU-to-GPU frame step into `current` (75/25 EMA).
@@ -2568,6 +2610,12 @@ fn pacer() {
             let gen_value = front.gen_value;
             // SAFETY: reading fence completion value.
             let completed = unsafe { p.gen_fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                p.frames.clear();
+                p.last_gpu_ready = None;
+                WAITING.notify_all();
+                continue;
+            }
             if completed < gen_value {
                 let fence = p.gen_fence.clone();
                 drop(presenting);
@@ -2616,7 +2664,14 @@ fn pacer() {
         // `Kept` immediately so Frame N+1 is never delayed behind a slow timer.
         if let Some(next) = p.frames.get(1) {
             // SAFETY: reading fence completion value.
-            if unsafe { p.gen_fence.GetCompletedValue() } >= next.gen_value {
+            let gen_done = unsafe { p.gen_fence.GetCompletedValue() };
+            if gen_done == u64::MAX {
+                p.frames.clear();
+                p.last_gpu_ready = None;
+                WAITING.notify_all();
+                continue;
+            }
+            if fence_reached(gen_done, next.gen_value) {
                 if let Some(done) = p.frames.pop_front() {
                     p.finish_frame(host, done);
                     WAITING.notify_all();
@@ -2632,9 +2687,10 @@ fn pacer() {
                 let wait = (remaining - Duration::from_micros(1500)).min(Duration::from_millis(2));
                 presenting = WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0;
             } else {
-                // High-precision final wait (< 2 ms) without holding PRESENTING lock.
+                // High-precision final wait (strictly bounded <= 2 ms) without holding PRESENTING lock.
+                let deadline = due.min(now + Duration::from_millis(2));
                 drop(presenting);
-                while Instant::now() < due {
+                while Instant::now() < deadline {
                     std::thread::yield_now();
                 }
                 presenting = held(&PRESENTING);
@@ -2858,7 +2914,17 @@ impl ForStreamline {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, Instant, Shown, anchor_wait_cap, build_frame_schedule, clamp_step, smooth_gpu_interval};
+    use super::{Duration, Instant, Shown, anchor_wait_cap, build_frame_schedule, clamp_step, fence_reached, smooth_gpu_interval};
+
+    #[test]
+    fn fence_reached_rejects_device_removed_sentinel() {
+        assert!(fence_reached(0, 0));
+        assert!(fence_reached(5, 5));
+        assert!(fence_reached(6, 5));
+        assert!(!fence_reached(4, 5));
+        assert!(!fence_reached(u64::MAX, 5));
+        assert!(!fence_reached(u64::MAX, 0));
+    }
 
     #[test]
     fn gpu_interval_ema_and_even_frame_schedule() {
