@@ -86,7 +86,8 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
@@ -1357,6 +1358,9 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// [`crate::hudless::take_bars`]' output, kept across presents: the
+    /// cinematic bars' rectangles are rewritten into it each frame.
+    bars: Vec<windows::Win32::Foundation::RECT>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1445,6 +1449,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            bars: Vec::new(),
         })
     }
 
@@ -1848,7 +1853,11 @@ impl Presenting {
             ..Default::default()
         };
         let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let gen_desc = D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..desc
+        };
+        let generated = (0..count).map(|_| texture(&gen_desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -2033,6 +2042,11 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
 /// What one of NGX's evaluations is told, besides its index.
 struct Evaluation<'a> {
     feature: &'a NgxFeature,
+    backbuffer: &'a ID3D12Resource,
+    /// Generating from the HUD-free picture with `mvfg::interface`
+    /// recompositing on top (`LARP_FG_HUD_RECOMPOSITE=1`); the subrect and
+    /// `UserInterfaceRecompositionEnabled` parameters are only set then.
+    recomposite: bool,
     pictures: &'a Pictures,
     inputs: &'a Inputs,
     view: &'a View,
@@ -2043,6 +2057,41 @@ struct Evaluation<'a> {
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
+}
+
+/// Whether NGX frame generation generates from the HUD-free picture (`bare`)
+/// and recomposites the untouched HUD on top via [`crate::mvfg::interface`]
+/// (`LARP_FG_HUD_RECOMPOSITE=1`, off by default so NGX uses native `DLSSG.HUDLess`
+/// cleanly without overwriting semi-transparent HUD regions).
+fn hud_recomposite() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fg_flag("LARP_FG_HUD_RECOMPOSITE"))
+}
+
+/// Whether generated frames get the cinematic bars repainted on them where
+/// no interface recomposite runs (`LARP_FG_BARS_REPAINT=1`, off by
+/// default): the repaint clears the bar rectangles to black after
+/// generation, which also wipes anything the title drew into them after
+/// the hero composite (subtitles, prompts) — opt-in until verified.
+fn fg_bars_repaint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fg_flag("LARP_FG_BARS_REPAINT"))
+}
+
+/// An `LARP_FG_*` on/off switch: `1`/`on`/`true` (any case, `yes` too) is
+/// on; unset, empty or `0`/`off`/`false`/`no` is off; anything else is off
+/// and said once.
+fn fg_flag(name: &str) -> bool {
+    let Some(value) = std::env::var_os(name) else { return false };
+    let value = value.to_string_lossy().trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "0" | "off" | "false" | "no" => false,
+        "1" | "on" | "true" | "yes" => true,
+        _ => {
+            tracing::warn!("{name}={value}: not one of 1/on/true or 0/off/false; treated as off");
+            false
+        }
+    }
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -2058,7 +2107,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
-    map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
+    map.set_resource(c"DLSSG.Backbuffer", e.backbuffer.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
     map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
     map.set_resource(
@@ -2121,6 +2170,21 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
         map.set_u32(base[1], 0);
         map.set_u32(size[0], used[0]);
         map.set_u32(size[1], used[1]);
+    }
+    if e.recomposite {
+        // Only where `mvfg::interface` puts the interface back: NGX's
+        // native `DLSSG.HUDLess` path keeps the parameters it always had.
+        map.set_u32(c"DLSSG.UserInterfaceRecompositionEnabled", u32::from(e.hudless.is_some()));
+        let pic_size = [e.pictures.made_for.0, e.pictures.made_for.1];
+        for (base, size, used) in [
+            ([c"DLSSG.BackbufferSubrectBaseX", c"DLSSG.BackbufferSubrectBaseY"], [c"DLSSG.BackbufferSubrectWidth", c"DLSSG.BackbufferSubrectHeight"], pic_size),
+            ([c"DLSSG.OutputInterpolatedSubrectBaseX", c"DLSSG.OutputInterpolatedSubrectBaseY"], [c"DLSSG.OutputInterpolatedSubrectWidth", c"DLSSG.OutputInterpolatedSubrectHeight"], pic_size),
+        ] {
+            map.set_u32(base[0], 0);
+            map.set_u32(base[1], 0);
+            map.set_u32(size[0], used[0]);
+            map.set_u32(size[1], used[1]);
+        }
     }
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
@@ -2446,6 +2510,11 @@ pub(crate) fn present(
     }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
+    // The rectangles the hero composite's scissor left unwritten (a
+    // cinematic's bars), for the frames generated from it — rewritten
+    // into the buffer `p` keeps across presents.
+    let mut bars = std::mem::take(&mut p.bars);
+    crate::hudless::take_bars(shown.texture.as_raw() as usize, size, &mut bars);
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
@@ -2614,10 +2683,17 @@ pub(crate) fn present(
                     )]);
                 }
                 zones.mark(list, feature.made_for.generator.card_name());
+                let mut recomposite: Option<(&ID3D12Resource, &[ID3D12Resource])> = None;
                 match &feature.of {
                     Of::Ngx(ngx) => {
+                        let bare = hud_recomposite()
+                            .then_some(hudless.as_ref())
+                            .flatten()
+                            .filter(|h| hudless_bare_fits(h, &pictures.kept));
                         let evaluation = Evaluation {
                             feature: ngx,
+                            backbuffer: bare.unwrap_or(&pictures.kept),
+                            recomposite: bare.is_some(),
                             pictures: &pictures,
                             inputs: &inputs,
                             view: &view,
@@ -2625,7 +2701,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: if bare.is_some() { None } else { hudless.as_ref() },
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -2634,18 +2710,21 @@ pub(crate) fn present(
                                 break;
                             }
                         }
+                        if failure.is_none() {
+                            recomposite = bare.map(|b| (b, pictures.generated.as_slice()));
+                        }
                     }
                     Of::Fsr(context) => {
                         // DittoSR's generation ignores the picture without the
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                            }
-                        });
+                        // `LARP_FG_HUD_RECOMPOSITE=1` opts AMD FSR FG into the
+                        // same bare + `mvfg::interface` (PASS == 7) path for A/B.
+                        let bare = (context.library() == crate::ffx::Library::Ditto || hud_recomposite())
+                            .then_some(hudless.as_ref())
+                            .flatten()
+                            .filter(|h| hudless_bare_fits(h, &pictures.kept));
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -2667,24 +2746,22 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: if bare.is_some() { None } else { hudless.as_ref() },
                         };
                         failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
-                            let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
-                                }
-                            }
+                        if failure.is_none() {
+                            recomposite = bare.map(|b| (b, &pictures.generated[..1]));
                         }
                     }
                     Of::Mvfg(context) => {
+                        // Its generation is given the picture without the
+                        // interface too, and what differs is put back over
+                        // its frames, unmoved ([`crate::mvfg::interface`]).
+                        let bare = hudless.as_ref().filter(|h| hudless_bare_fits(h, &pictures.kept));
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -2695,12 +2772,51 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
+                        if failure.is_none() {
+                            recomposite = bare.map(|b| (b, pictures.generated.as_slice()));
+                        }
+                    }
+                }
+                let mut generated_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                if failure.is_none() {
+                    let paint_bars = !bars.is_empty();
+                    if let Some((bare, outputs)) = recomposite {
+                        // Paint unwritten letterbox bars BEFORE `mvfg::interface` so any
+                        // subtitles or HUD elements inside the bars (`kept != bare`) are
+                        // preserved cleanly on top instead of overwritten with black.
+                        if paint_bars {
+                            repaint_bars(
+                                host,
+                                list,
+                                &pictures.generated,
+                                &bars,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            );
+                        }
+                        if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, outputs, size, format) {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Relaxed) {
+                                tracing::warn!("{} frame generation: the interface not put back ({why})", generator.name());
+                            }
+                        }
+                    } else if paint_bars && fg_bars_repaint() {
+                        // No recomposite ran, so nothing puts back what the
+                        // title drew into the bars after the hero composite:
+                        // the black repaint is opt-in ([`fg_bars_repaint`]).
+                        repaint_bars(
+                            host,
+                            list,
+                            &pictures.generated,
+                            &bars,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        );
+                        generated_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
                     }
                 }
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                    .map(|g| transition(g, generated_state, PICTURE_REST))
                     .collect();
                 list.ResourceBarrier(&to_show);
                 if let Some(hudless) = &hudless {
@@ -2714,6 +2830,7 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    p.bars = bars;
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -3396,6 +3513,44 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+}
+
+
+fn hudless_bare_fits(hudless: &ID3D12Resource, kept: &ID3D12Resource) -> bool {
+    if !crate::mvfg::interface_ready() {
+        return false;
+    }
+    // SAFETY: live D3D12 resources from the active frame.
+    let (a, b) = unsafe { (hudless.GetDesc(), kept.GetDesc()) };
+    (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+}
+
+/// Paints unwritten letterbox `bars` onto every generated texture via `ClearRenderTargetView`,
+/// leaving each resource in `end_state` (`UNORDERED_ACCESS` before `mvfg::interface`, or
+/// `RENDER_TARGET` when transitioning directly to `PICTURE_REST`).
+unsafe fn repaint_bars(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    outputs: &[ID3D12Resource],
+    bars: &[windows::Win32::Foundation::RECT],
+    end_state: D3D12_RESOURCE_STATES,
+) {
+    debug_assert!(outputs.len() <= MOST_GENERATED as usize);
+    for (i, g) in outputs.iter().enumerate() {
+        // SAFETY: live command list, output texture in UAV state, and dedicated host RTV slot.
+        unsafe {
+            list.ResourceBarrier(&[transition(
+                g,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            let rtv = host.rtv(i as u32, Some(g), None);
+            list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], Some(bars));
+            if end_state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                list.ResourceBarrier(&[transition(g, D3D12_RESOURCE_STATE_RENDER_TARGET, end_state)]);
+            }
+        }
     }
 }
 
