@@ -88,8 +88,8 @@ void scrgb_to_pq(uint3 id : SV_DispatchThreadID) {
 
 /// Views in our heap, used as a ring (`crate::sharpen::VIEWS`'s pattern):
 /// a pass writes two (the input's shader view, the output's unordered
-/// access view).
-const VIEWS: u32 = 64;
+/// access view); up to three passes per frame (picture, hudless, output).
+const VIEWS: u32 = 96;
 
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -101,6 +101,7 @@ struct Pass {
     pq_to_scrgb: OnceLock<Option<ID3D12PipelineState>>,
     scrgb_to_pq: OnceLock<Option<ID3D12PipelineState>>,
     textures: Mutex<Option<([u32; 2], ID3D12Resource, ID3D12Resource)>>,
+    hudless: Mutex<Option<([u32; 2], ID3D12Resource)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -172,6 +173,7 @@ impl Pass {
                 pq_to_scrgb: OnceLock::new(),
                 scrgb_to_pq: OnceLock::new(),
                 textures: Mutex::new(None),
+                hudless: Mutex::new(None),
             })
         }
     }
@@ -200,17 +202,9 @@ impl Pass {
         }
     }
 
-    /// Our two textures for `size` (display pixels), `R16G16B16A16_FLOAT`,
-    /// always kept in the unordered-access state outside the brief
-    /// windows [`generate`] and [`encode`] transition them for: the one
-    /// there is if it is already that size, else two new ones.
-    fn textures(&self, device: &ID3D12Device, size: [u32; 2]) -> Option<(ID3D12Resource, ID3D12Resource)> {
-        let mut made = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((s, input, output)) = made.as_ref() {
-            if *s == size {
-                return Some((input.clone(), output.clone()));
-            }
-        }
+    /// One `R16G16B16A16_FLOAT` bridge texture for `size`, always kept in the
+    /// unordered-access state outside `fsrfg::Context::generate`.
+    fn make_texture(device: &ID3D12Device, size: [u32; 2], name: &str) -> Option<ID3D12Resource> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(size[0]),
@@ -224,28 +218,52 @@ impl Pass {
             Alignment: 0,
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let one = |name: &str| -> Option<ID3D12Resource> {
-            let mut out: Option<ID3D12Resource> = None;
-            // SAFETY: plain creation of a texture, in the unordered
-            // access state this module always keeps it in outside its
-            // own brief use of it.
-            let result = unsafe {
-                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out)
-            };
-            match (result, out) {
-                (Ok(()), Some(t)) => {
-                    crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &t);
-                    Some(t)
-                }
-                (result, _) => {
-                    tracing::warn!(%name, size = format_args!("{}x{}", size[0], size[1]), error = ?result, "FSR frame generation: an HDR10 bridge texture could not be made");
-                    None
-                }
-            }
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture, in the unordered access state
+        // this module always keeps it in outside its own brief use of it.
+        let result = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out)
         };
-        let (input, output) = (one("input")?, one("output")?);
+        match (result, out) {
+            (Ok(()), Some(t)) => {
+                crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &t);
+                Some(t)
+            }
+            (result, _) => {
+                tracing::warn!(%name, size = format_args!("{}x{}", size[0], size[1]), error = ?result, "FSR frame generation: an HDR10 bridge texture could not be made");
+                None
+            }
+        }
+    }
+
+    /// Our two textures for `size` (display pixels), `R16G16B16A16_FLOAT`,
+    /// always kept in the unordered-access state outside the brief
+    /// windows [`generate`] and [`encode`] transition them for: the one
+    /// there is if it is already that size, else two new ones.
+    fn textures(&self, device: &ID3D12Device, size: [u32; 2]) -> Option<(ID3D12Resource, ID3D12Resource)> {
+        let mut made = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((s, input, output)) = made.as_ref() {
+            if *s == size {
+                return Some((input.clone(), output.clone()));
+            }
+        }
+        let (input, output) = (Self::make_texture(device, size, "input")?, Self::make_texture(device, size, "output")?);
         *made = Some((size, input.clone(), output.clone()));
         Some((input, output))
+    }
+
+    /// Lazily allocated `R16G16B16A16_FLOAT` texture for decoding the PQ
+    /// HUDless colour input into scRGB when the HDR10 bridge is active.
+    fn hudless_texture(&self, device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+        let mut made = self.hudless.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((s, tex)) = made.as_ref()
+            && *s == size
+        {
+            return Some(tex.clone());
+        }
+        let tex = Self::make_texture(device, size, "hudless")?;
+        *made = Some((size, tex.clone()));
+        Some(tex)
     }
 
     fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
@@ -310,6 +328,12 @@ impl Pass {
 pub(crate) fn textures(size: [u32; 2]) -> Option<(ID3D12Resource, ID3D12Resource)> {
     let host = crate::host::host()?;
     pass(&host.device)?.textures(&host.device, size)
+}
+
+/// Our scRGB texture for decoding a PQ HUDless colour texture of `size`.
+pub(crate) fn hudless_texture(size: [u32; 2]) -> Option<ID3D12Resource> {
+    let host = crate::host::host()?;
+    pass(&host.device)?.hudless_texture(&host.device, size)
 }
 
 /// Records decoding `src` (the title's PQ picture, an SRV's state) into
