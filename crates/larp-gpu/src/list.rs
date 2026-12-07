@@ -1780,11 +1780,6 @@ extern "system" fn clear_rtv(
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
-    // What an interface layer holds where there is no interface, for the
-    // colour without it under HDR output (`crate::hudless`).
-    if rects.is_none() && crate::hudless::hdr_wanted() {
-        crate::hudless::title_cleared(record.resource, *color, record.desc());
-    }
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;

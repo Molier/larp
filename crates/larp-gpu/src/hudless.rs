@@ -16,21 +16,14 @@
 //! ([`submitted`], from `crate::host`), and the present of its target
 //! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
 //! for it since the target's last present.
-//!
-//! Under HDR10 output the title draws no interface composite into the
-//! presented texture; its HDR output pass is drawn a second time with the
-//! interface layer cleared instead (the section "Under HDR output" below).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RENDER_TARGET_VIEW_DESC_0,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_TEX2D_RTV, ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::host::HostList;
@@ -127,44 +120,20 @@ pub(crate) const CARD_COPY: &str =
 /// each with their shader hashes: the interface is in the copy if one of
 /// them draws it before the composite, and the hashes say whether the
 /// composite's are [`INTERFACE_COMPOSITE`]'s.
-pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) -> Seen {
-    let Some(texture) = crate::resource::host_resource(target) else { return Seen::Not };
+pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
+    let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
+    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
+        return;
+    }
     let composite =
         triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
-        if composite && crate::hdr::active() {
-            // Under HDR output the composite has not been seen drawing into a
-            // presented texture: where it draws instead says where the
-            // interface goes (said once).
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                // SAFETY: a live texture.
-                let desc = unsafe { texture.GetDesc() };
-                tracing::info!(
-                    width = desc.Width,
-                    height = desc.Height,
-                    format = desc.Format.0,
-                    flags = format_args!("{:#x}", desc.Flags.0),
-                    resource = format_args!("{target:?}"),
-                    "frame generation: under HDR output the title's interface composite draws into a texture it \
-                     does not present (said once)"
-                );
-            }
-        }
-        return Seen::Not;
-    }
     if !composite {
-        let hdr_output = triangle
-            && hdr_mode() != HdrMode::Off
-            && crate::hdr::active()
-            && HDR_OUTPUT.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let key = std::ptr::from_ref(pipeline) as usize;
         let mut seen = lock(&SEEN);
-        let first = !seen.contains(&key) && seen.len() < 24;
-        if first {
+        if !seen.contains(&key) && seen.len() < 24 {
             seen.push(key);
             let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
             tracing::info!(
@@ -178,17 +147,17 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
                  colour without the interface)"
             );
         }
-        return Seen::Other { first, hdr_output };
+        return;
     }
     HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed);
     if list.hudless() != 0 {
         HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
-        return Seen::Composite;
+        return;
     }
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
-    let Some(host_texture) = crate::resource::host_copy(target) else { return Seen::Composite };
+    let Some(host_texture) = crate::resource::host_copy(target) else { return };
     let Some(layout) = list.layout_now(&host_texture) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -197,9 +166,9 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
                  the interface is copied for it (said once)"
             );
         }
-        return Seen::Composite;
+        return;
     };
-    let Some(copy) = hudless_texture(texture, id) else { return Seen::Composite };
+    let Some(copy) = hudless_texture(texture, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
@@ -234,7 +203,6 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
              interface composite (first time)"
         );
     }
-    Seen::Composite
 }
 
 /// One of the four textures the colour without the interface is copied to
@@ -268,9 +236,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
         let mut ours = desc;
         ours.Format = format;
-        // A target too: under HDR output the colour without the interface
-        // is drawn into it ([`hdr_begin`]), not copied.
-        ours.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
         let textures = (0..4)
             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
@@ -355,272 +321,4 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
-}
-
-// ---------------------------------------------------------------------------
-// Under HDR output.
-//
-// With HDR10 output the title never draws the interface composite
-// ([`INTERFACE_COMPOSITE`]) into the texture it presents: the only draw seen
-// there is one full-screen triangle with no blend, its HDR output pass
-// ([`HDR_OUTPUT`]), which writes every pixel of the PQ picture and, by its
-// inputs, takes the interface layer in with the scene. No copy is taken in
-// front of it, and frame generation moved the interface with the scene's
-// motion vectors (subtitles doubled above and below while driving).
-//
-// The colour without the interface is drawn instead: right after the title's
-// HDR output pass, the same draw again, with the same pipeline and root
-// arguments, into one of the hudless textures, while the interface layer it
-// reads holds what the title cleared it to at the frame's start (its own
-// clear colour and view, [`title_cleared`]). The layer is saved into a texture
-// of ours before that clear and copied back after the draw, so the title
-// finds it as it left it. The interface layer is the one view of the draw
-// that is an 8-bit RGBA target of the picture's size and is cleared by the
-// title (`crate::draw` `State::hdr_output_layer`); unsure, nothing is drawn
-// and the reason is said once. The copy is the presented picture's own
-// encoding (the same pass, the same format: PQ R10G10B10A2).
-//
-// `LARP_FG_HUDLESS_HDR=0` switches this off (frame generation then works as
-// before it); `LARP_FG_HUDLESS_HDR=force` takes a layer never seen cleared as
-// cleared to transparent black. `LARP_FG_HUDLESS=0` switches off both.
-// ---------------------------------------------------------------------------
-
-/// The title's HDR output pass: one full-screen triangle, no blend, into
-/// the texture it presents under HDR10 output (vertex, pixel; seen in every
-/// HDR session's log as the only pipeline drawing there).
-pub(crate) const HDR_OUTPUT: [&str; 2] = ["8652ce3974dde3c4", "76cf21306691cd0c"];
-
-/// What [`before_target_draw`] saw.
-pub(crate) enum Seen {
-    /// No draw into a texture the title presents.
-    Not,
-    /// The interface composite.
-    Composite,
-    /// Another pipeline into a presented texture: `first`, the first time it
-    /// is seen (its views are worth a line); `hdr_output`, the title's HDR
-    /// output pass with the HDR capture on ([`hdr_begin`]).
-    Other { first: bool, hdr_output: bool },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum HdrMode {
-    Off,
-    On,
-    /// A layer never seen cleared is taken as cleared to transparent black.
-    Force,
-}
-
-/// `LARP_FG_HUDLESS_HDR`: on by default; `0`/`off`/`false`/`no` off,
-/// `force` see [`HdrMode::Force`]. Off too with `LARP_FG_HUDLESS=0`.
-pub(crate) fn hdr_mode() -> HdrMode {
-    static MODE: std::sync::OnceLock<HdrMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_FG_HUDLESS_HDR").map(|v| v.trim().to_ascii_lowercase()) {
-            Ok(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => HdrMode::Off,
-            Ok(v) if v == "force" => HdrMode::Force,
-            _ => HdrMode::On,
-        };
-        if mode != HdrMode::On {
-            tracing::info!(?mode, "hudless: LARP_FG_HUDLESS_HDR set, the HDR output pass's capture is {mode:?}");
-        }
-        mode
-    })
-}
-
-/// Whether the HDR capture looks at anything now (cheap: atomics).
-#[inline]
-pub(crate) fn hdr_wanted() -> bool {
-    wanted() && crate::hdr::active() && hdr_mode() != HdrMode::Off
-}
-
-/// The title's last full clears of render targets (texture address, its
-/// colour, its view), while the HDR capture is on: what an interface layer
-/// holds where there is no interface.
-#[derive(Clone, Copy)]
-pub(crate) struct Cleared {
-    pub(crate) colour: [f32; 4],
-    pub(crate) desc: Option<D3D12_RENDER_TARGET_VIEW_DESC>,
-}
-
-static CLEARS: Mutex<Vec<(usize, Cleared)>> = Mutex::new(Vec::new());
-
-/// The title cleared the whole of title texture `resource` to `colour`
-/// through a view described by `desc` (`crate::list` `clear_rtv`).
-pub(crate) fn title_cleared(resource: This, colour: [f32; 4], desc: Option<D3D12_RENDER_TARGET_VIEW_DESC>) {
-    if !hdr_wanted() {
-        return;
-    }
-    let key = resource as usize;
-    let mut clears = lock(&CLEARS);
-    if let Some(at) = clears.iter().position(|(r, _)| *r == key) {
-        clears.remove(at);
-    } else if clears.len() >= 64 {
-        clears.remove(0);
-    }
-    clears.push((key, Cleared { colour, desc }));
-}
-
-/// What the title last cleared title texture `resource` to, if it did.
-pub(crate) fn cleared_to(resource: This) -> Option<Cleared> {
-    lock(&CLEARS).iter().rev().find(|(r, _)| *r == resource as usize).map(|(_, c)| *c)
-}
-
-/// The draw of the colour without the interface under way in a list
-/// ([`hdr_begin`] to [`hdr_end`]).
-pub(crate) struct HdrRedraw {
-    id: u64,
-    shown: usize,
-    texture: ID3D12Resource,
-    layer: std::sync::Arc<crate::resource::HostTexture>,
-    layout: u32,
-    saved: ID3D12Resource,
-    /// Our target view of `texture`, for the redraw.
-    pub(crate) rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
-}
-
-/// Our textures the interface layer is saved into, by the layer's
-/// description (one at a time: the title has one layer).
-static SAVED: Mutex<Option<(u64, [u32; 2], i32, ID3D12Resource)>> = Mutex::new(None);
-
-fn saved_texture(layer: &ID3D12Resource) -> Option<ID3D12Resource> {
-    // SAFETY: a live texture.
-    let desc = unsafe { layer.GetDesc() };
-    let key = (desc.Width, [desc.Height, u32::from(desc.MipLevels)], desc.Format.0);
-    let mut slot = lock(&SAVED);
-    if let Some((w, hm, f, t)) = slot.as_ref()
-        && (*w, *hm, *f) == key
-    {
-        return Some(t.clone());
-    }
-    let mut ours = desc;
-    ours.Flags = D3D12_RESOURCE_FLAG_NONE;
-    ours.Alignment = 0;
-    let made = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
-    *slot = Some((key.0, key.1, key.2, made.clone()));
-    Some(made)
-}
-
-/// Says once why no colour without the interface is drawn under HDR.
-pub(crate) fn hdr_refused(why: &str) {
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = lock(&SAID);
-    if said.len() < 8 && !said.iter().any(|s| s == why) {
-        said.push(why.to_owned());
-        tracing::warn!(
-            "frame generation: under HDR output no colour without the interface is drawn at the title's HDR \
-             output pass: {why} (said once; the interface moves with the scene in generated frames)"
-        );
-    }
-}
-
-/// Right after the title's HDR output pass into presented title texture
-/// `target` (format `format` by its view) recorded into `list`, reading the
-/// interface layer `layer` that the title cleared as `cleared`: saves the
-/// layer, clears it as the title did, takes a hudless texture to a target and
-/// gives its view ([`HdrRedraw::rtv`]). The caller sets it as the only target,
-/// draws the same draw again and calls [`hdr_end`]. None: nothing recorded.
-pub(crate) fn hdr_begin(
-    list: &HostList,
-    target: This,
-    format: DXGI_FORMAT,
-    layer: This,
-    cleared: Cleared,
-) -> Option<HdrRedraw> {
-    if list.hudless() != 0 {
-        HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
-    let host = crate::host::host()?;
-    let texture = crate::resource::host_resource(target)?;
-    let shown = texture.as_raw() as usize;
-    let layer_copy = crate::resource::host_copy(layer)?;
-    let Some(layout) = list.layout_now(&layer_copy) else {
-        hdr_refused("the interface layer has more than one subresource");
-        return None;
-    };
-    if layout == crate::barriers::LAYOUT_UNDEFINED {
-        hdr_refused("the interface layer is in no layout at the pass");
-        return None;
-    }
-    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    let ours = hudless_texture(texture, id)?;
-    // SAFETY: a live texture.
-    let ours_format = unsafe { ours.GetDesc() }.Format;
-    if ours_format != format {
-        hdr_refused(&format!("the pass writes format {} and the copies are {}", format.0, ours_format.0));
-        return None;
-    }
-    let saved = saved_texture(&layer_copy.texture)?;
-    let l = &list.list;
-    let whole = crate::barriers::WHOLE;
-    use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_RENDER_TARGET, around, record_textures};
-    let [to_read, read_back] = around(&layer_copy.texture, whole, layout, ACCESS_COPY_SOURCE);
-    let [to_clear, clear_back] = around(&layer_copy.texture, whole, layout, ACCESS_RENDER_TARGET);
-    let clear_view = host.rtv(1, Some(&layer_copy.texture), cleared.desc.as_ref());
-    let view = D3D12_RENDER_TARGET_VIEW_DESC {
-        Format: format,
-        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_RTV { MipSlice: 0, PlaneSlice: 0 } },
-    };
-    let rtv = host.rtv(0, Some(&ours), Some(&view));
-    // SAFETY: an open list; the layer in `layout` here (the list's own
-    // record of it), taken to each use's layout and back; ours at rest as a
-    // copy's destination.
-    unsafe {
-        record_textures(l, std::slice::from_ref(&to_read));
-        l.CopyResource(&saved, &layer_copy.texture);
-        record_textures(l, std::slice::from_ref(&read_back));
-        record_textures(l, std::slice::from_ref(&to_clear));
-        l.ClearRenderTargetView(clear_view, &cleared.colour, None);
-        record_textures(l, std::slice::from_ref(&clear_back));
-        l.ResourceBarrier(&[crate::host::transition(
-            &ours,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_RENDER_TARGET,
-        )]);
-    }
-    list.keep(&ours);
-    list.keep(&saved);
-    Some(HdrRedraw { id, shown, texture: ours, layer: layer_copy, layout, saved, rtv })
-}
-
-/// After the redraw of [`hdr_begin`]: the layer given back what the title
-/// left in it, ours back at rest, and the frame tagged with it.
-pub(crate) fn hdr_end(list: &HostList, redraw: HdrRedraw) {
-    let HdrRedraw { id, shown, texture, layer, layout, saved, .. } = redraw;
-    let l = &list.list;
-    use crate::barriers::{ACCESS_COPY_DEST, WHOLE, around, record_textures};
-    let [to_write, write_back] = around(&layer.texture, WHOLE, layout, ACCESS_COPY_DEST);
-    // SAFETY: as in `hdr_begin`.
-    unsafe {
-        l.ResourceBarrier(&[
-            crate::host::transition(&texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
-            crate::host::transition(&saved, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        ]);
-        record_textures(l, std::slice::from_ref(&to_write));
-        l.CopyResource(&layer.texture, &saved);
-        record_textures(l, std::slice::from_ref(&write_back));
-        l.ResourceBarrier(&[crate::host::transition(
-            &saved,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        )]);
-    }
-    // SAFETY: a live texture.
-    let desc = unsafe { layer.texture.GetDesc() };
-    list.hold(Box::new(layer));
-    let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture });
-    drop(pending);
-    list.mark_hudless(id);
-    HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::info!(
-            layer = format_args!("{}x{} format {}", desc.Width, desc.Height, desc.Format.0),
-            "frame generation: under HDR output the colour without the interface is drawn by the title's HDR \
-             output pass again with its interface layer cleared as the title clears it (first time)"
-        );
-    }
 }

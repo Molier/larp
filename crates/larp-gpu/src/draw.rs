@@ -4234,7 +4234,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn cells_before(&self, list: &HostList) -> Option<(u64, usize, u64)> {
         let target = *self.targets.first()?;
-        let texture = crate::resource::host_resource(target as This)?;
+        let texture = crate::resource::host_made(target as This)?;
         let (on, of, slot) = CELLS_READ.with(std::cell::Cell::get);
         let before = if on == std::ptr::from_ref(list) as usize && of == target {
             slot
@@ -4250,7 +4250,7 @@ impl State {
     fn cells_after(&self, list: &HostList, before: Option<(u64, usize, u64)>) {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         let Some((op, target, before)) = before else { return };
-        let Some(texture) = crate::resource::host_resource(target as This) else { return };
+        let Some(texture) = crate::resource::host_made(target as This) else { return };
         let Some(after) = crate::capture::probe_cells(&list.list, texture) else { return };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
@@ -4620,7 +4620,7 @@ impl State {
         // What it draws into (a dispatch writes through its views below).
         if !compute {
             let described = |t: usize| {
-                crate::resource::host_resource(t as This).map(|r| {
+                crate::resource::host_made(t as This).map(|r| {
                     // SAFETY: a live resource.
                     let d = unsafe { r.GetDesc() };
                     format!("{t:#x} {}x{} f{}", d.Width, d.Height, d.Format.0)
@@ -4774,7 +4774,7 @@ impl State {
             )
         };
         let texture = |r: This| {
-            crate::resource::host_resource(r).map(|t| {
+            crate::resource::host_made(r).map(|t| {
                 // SAFETY: a live resource.
                 let d = unsafe { t.GetDesc() };
                 format!(
@@ -6236,7 +6236,7 @@ impl State {
         let targets: Vec<String> = self
             .targets
             .iter()
-            .filter_map(|&t| crate::resource::host_resource(t as This))
+            .filter_map(|&t| crate::resource::host_made(t as This))
             .map(|t| {
                 // SAFETY: a live resource.
                 let d = unsafe { t.GetDesc() };
@@ -6296,200 +6296,20 @@ impl State {
     /// `triangle`: one triangle, one instance (the composite's shape).
     /// Only copies and barriers are recorded; the target is moved back to
     /// a render target by the draw's own preparation.
-    ///
-    /// Some: the draw is the title's HDR output pass, and the colour without
-    /// the interface is to be drawn after it ([`State::hudless_redraw`]):
-    /// the presented target and the interface layer it reads, as the title
-    /// cleared it.
-    fn before_shown_target(&self, list: &HostList, triangle: bool) -> Option<(This, This, crate::hudless::Cleared)> {
+    fn before_shown_target(&self, list: &HostList, triangle: bool) {
         if self.depth != 0 {
-            return None;
+            return;
         }
         let &[target] = self.targets.as_slice() else {
-            return None;
-        };
-        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        if p.compute || p.mesh {
-            return None;
-        }
-        let crate::hudless::Seen::Other { first, hdr_output } =
-            crate::hudless::before_target_draw(list, target as This, p, triangle)
-        else {
-            return None;
-        };
-        if first {
-            // Once a pipeline: the views its shaders read, so a log says
-            // which one is the interface layer.
-            tracing::info!(
-                pipeline = %p.name,
-                target = format_args!("{target:#x}"),
-                views = ?self.shown_views(p, target as This),
-                "frame generation: the views read by a pipeline that draws into the texture the title presents \
-                 (stage hash, kind, root slot + table offset: what the view is)"
-            );
-        }
-        if !hdr_output {
-            return None;
-        }
-        let (layer, cleared) = self.hdr_output_layer(p, target as This)?;
-        Some((target as This, layer, cleared))
-    }
-
-    /// The textures a draw of `p` reads through its tables, each as
-    /// (title resource, host texture), with the view's stage hash, kind,
-    /// slot and table offset: what [`State::shown_views`] says and
-    /// [`State::hdr_output_layer`] picks from.
-    fn table_textures(&self, p: &HostPipeline) -> Vec<(String, Option<(This, ID3D12Resource)>)> {
-        let mut out = Vec::new();
-        for stage in &p.stages {
-            for u in &stage.translated().used {
-                if !matches!(u.kind, ResourceType::Srv) {
-                    continue;
-                }
-                let at = format!("{} {:?} s{}+{}", &stage.shader.hash, u.root, u.slot, u.table_offset_dwords);
-                let view = match (u.root, self.roots_ref(false).get(usize::from(u.slot))) {
-                    (RootType::Table, Some(Root::Table(table))) => {
-                        crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
-                    }
-                    _ => {
-                        out.push((format!("{at}: not a table view"), None));
-                        continue;
-                    }
-                };
-                match view {
-                    Some(View::Shader(r, _)) if r != 0 => {
-                        let texture = crate::resource::host_resource(r as This).cloned();
-                        let what = match &texture {
-                            Some(t) => {
-                                // SAFETY: a live resource.
-                                let d = unsafe { t.GetDesc() };
-                                let cleared = crate::hudless::cleared_to(r as This)
-                                    .map_or(String::new(), |c| format!(" cleared to {:?}", c.colour));
-                                format!(
-                                    "{}x{}x{} f{} dim {} levels {} flags {:#x} of {r:#x}{cleared}",
-                                    d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Dimension.0, d.MipLevels, d.Flags.0
-                                )
-                            }
-                            None => format!("no host texture (a buffer?) of {r:#x}"),
-                        };
-                        out.push((format!("{at}: {what}"), texture.map(|t| (r as This, t))));
-                    }
-                    Some(v @ View::Placed(..)) => out.push((
-                        format!("{at}: placed memory, no resource object: {}", format!("{v:?}").chars().take(160).collect::<String>()),
-                        None,
-                    )),
-                    Some(v) => out.push((format!("{at}: {}", format!("{v:?}").chars().take(60).collect::<String>()), None)),
-                    None => out.push((format!("{at}: no view"), None)),
-                }
-            }
-        }
-        out
-    }
-
-    /// The views a draw of `p` into `target` reads, in words (logged once a
-    /// pipeline, [`State::before_shown_target`]).
-    fn shown_views(&self, p: &HostPipeline, target: This) -> Vec<String> {
-        self.table_textures(p)
-            .into_iter()
-            .map(|(what, t)| match t {
-                Some((r, _)) if r == target => format!("{what} (the target)"),
-                _ => what,
-            })
-            .collect()
-    }
-
-    /// The interface layer the title's HDR output pass `p` into `target`
-    /// reads: the one texture it reads through a table that is not the
-    /// target, is a 2D 8-bit RGBA render target of the target's size, and is
-    /// cleared by the title (with `LARP_FG_HUDLESS_HDR=force`: the one such
-    /// texture, cleared or not, taken as cleared to transparent black).
-    /// None, said once why, where that is not one texture.
-    fn hdr_output_layer(&self, p: &HostPipeline, target: This) -> Option<(This, crate::hudless::Cleared)> {
-        let shown = crate::resource::host_resource(target)?;
-        // SAFETY: a live resource.
-        let size = unsafe {
-            let d = shown.GetDesc();
-            (d.Width, d.Height)
-        };
-        let mut layers: Vec<This> = Vec::new();
-        for (_, texture) in self.table_textures(p) {
-            let Some((r, t)) = texture else { continue };
-            // SAFETY: a live resource.
-            let d = unsafe { t.GetDesc() };
-            let rgba8 = matches!(d.Format.0, 27..=32 | 87..=91);
-            if r != target
-                && rgba8
-                && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && d.DepthOrArraySize == 1
-                && d.SampleDesc.Count == 1
-                && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0
-                && (d.Width, d.Height) == size
-                && !layers.contains(&r)
-            {
-                layers.push(r);
-            }
-        }
-        let cleared: Vec<_> =
-            layers.iter().filter_map(|&r| crate::hudless::cleared_to(r).map(|c| (r, c))).collect();
-        match (cleared.as_slice(), layers.as_slice(), crate::hudless::hdr_mode()) {
-            ([one], _, _) => Some(*one),
-            ([], [one], crate::hudless::HdrMode::Force) => {
-                Some((*one, crate::hudless::Cleared { colour: [0.0; 4], desc: None }))
-            }
-            ([], [], _) => {
-                crate::hudless::hdr_refused("it reads no 8-bit RGBA target of the picture's size (no interface layer)");
-                None
-            }
-            ([], _, _) => {
-                crate::hudless::hdr_refused(
-                    "the 8-bit RGBA targets it reads were never seen cleared by the title \
-                     (LARP_FG_HUDLESS_HDR=force takes the one there is as cleared to transparent black)",
-                );
-                None
-            }
-            _ => {
-                crate::hudless::hdr_refused("it reads more than one cleared 8-bit RGBA target of the picture's size");
-                None
-            }
-        }
-    }
-
-    /// After the title's HDR output pass (`count` vertices, as it was
-    /// drawn): the same draw into a texture of ours with the interface layer
-    /// as the title cleared it, the colour without the interface
-    /// (`crate::hudless`), then the title's targets set again.
-    #[allow(clippy::too_many_arguments)]
-    fn hudless_redraw(
-        &mut self,
-        list: &HostList,
-        (target, layer, cleared): (This, This, crate::hudless::Cleared),
-        count: u32,
-        instances: u32,
-        from: u32,
-        first_instance: u32,
-    ) {
-        let format = self
-            .target_views
-            .first()
-            .and_then(|record| record.desc())
-            .map(|d| d.Format)
-            .filter(|f| f.0 != 0)
-            .or_else(|| {
-                // SAFETY: a live resource.
-                crate::resource::host_resource(target).map(|t| unsafe { t.GetDesc() }.Format)
-            });
-        let Some(format) = format else { return };
-        let Some(redraw) = crate::hudless::hdr_begin(list, target, format, layer, cleared) else {
             return;
         };
-        // SAFETY: an open list with the title's pass state still set; our
-        // texture in the target state, of the presented texture's size.
-        unsafe {
-            list.list.OMSetRenderTargets(1, Some(&redraw.rtv), false, None);
-            list.list.DrawInstanced(count, instances, from, first_instance);
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
         }
-        crate::hudless::hdr_end(list, redraw);
-        self.targets_viewed(list);
+        crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
     pub(crate) fn draw(
@@ -6505,11 +6325,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let hdr_output = if crate::hudless::wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1)
-        } else {
-            None
-        };
+        if crate::hudless::wanted() {
+            self.before_shown_target(list, vertices == 3 && instances == 1);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -6551,11 +6369,6 @@ impl State {
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
-            }
-            // Under HDR output with frame generation: the colour without the
-            // interface, drawn by the same pass (`crate::hudless`).
-            if let Some(plan) = hdr_output.filter(|_| hud.is_none() && frontend.is_none() && !rects) {
-                self.hudless_redraw(list, plan, count, instances, from, first_instance);
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -6810,8 +6623,7 @@ impl State {
             once!("rectangles: indexed ones not drawn");
         }
         if crate::hudless::wanted() {
-            // (the HDR output pass is not indexed: nothing drawn again here)
-            let _ = self.before_shown_target(list, false);
+            self.before_shown_target(list, false);
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
@@ -7658,7 +7470,7 @@ fn readable(
 #[cfg(feature = "diagnostics")]
 fn describe(view: Option<&View>) -> String {
     let texture = |r: This| {
-        crate::resource::host_resource(r).map(|t| {
+        crate::resource::host_made(r).map(|t| {
             // SAFETY: a live resource.
             let d = unsafe { t.GetDesc() };
             format!("{}x{} f{} flags {:#x} of {r:?}", d.Width, d.Height, d.Format.0, d.Flags.0)
