@@ -1460,14 +1460,6 @@ impl Presenting {
         }
     }
 
-    /// Drops retired objects (including HUDless read leases) whose GPU lists
-    /// have already completed on `self.fence`.
-    fn reap(&mut self) {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
-    }
-
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
@@ -2410,14 +2402,13 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     back: DXGI_FORMAT,
     plain: bool,
-    frame: u64,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
-    // ring of textures the title presents, and the matching same-frame copy
-    // submitted for it, if any, is it (`crate::hudless`). Consumed here whether
-    // or not this frame is generated: a copy of an earlier frame is never taken
-    // for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture, frame);
+    // ring of textures the title presents, and the first copy submitted for it
+    // since its last present, if any, is it (`crate::hudless`). Consumed
+    // here whether or not this frame is generated: a copy of an earlier
+    // frame's composite is never taken for a later one's.
+    let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -2435,7 +2426,6 @@ pub(crate) fn present(
         p.swap_chain = swap_chain.clone();
     }
     // (A frame that steps aside below records no list of ours.)
-    p.reap();
     p.land();
     // What still waits is shown in the window as it was when it was made.
     // On the present queue the last frame's pictures go on waiting (their
@@ -2594,7 +2584,7 @@ pub(crate) fn present(
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
-                        &hudless.texture,
+                        hudless,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
@@ -2611,7 +2601,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref().map(|h| &h.texture),
+                            hudless: hudless.as_ref(),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -2626,7 +2616,7 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().map(|h| &h.texture).filter(|h| {
+                        let bare = hudless.as_ref().filter(|h| {
                             context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
@@ -2653,7 +2643,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref().map(|h| &h.texture),
+                            hudless: hudless.as_ref(),
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -2691,7 +2681,7 @@ pub(crate) fn present(
                 list.ResourceBarrier(&to_show);
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
-                        &hudless.texture,
+                        hudless,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
@@ -2700,8 +2690,8 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
-    // What the list names (including the HUDless ring lease), until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless)));
+    // What the list names, until it has run.
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2993,7 +2983,6 @@ fn pacer() {
     let mut presenting = held(&PRESENTING);
     loop {
         if let Some(p) = presenting.as_mut() {
-            p.reap();
             p.land();
         }
         // On the present queue ([`Presenting::next_on_queue`]).

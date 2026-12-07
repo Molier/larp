@@ -22,13 +22,13 @@
 //! interface layer cleared instead (the section "Under HDR output" below).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RENDER_TARGET_VIEW_DESC_0,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_TEX2D_RTV, ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_TEX2D_RTV, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -70,249 +70,34 @@ pub(crate) fn wanted() -> bool {
 static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
-/// A copy of a presented texture taken without the interface.
-struct Copied<T> {
+/// A copy of a presented texture taken in front of the interface composite.
+struct Copied {
     id: u64,
-    /// The host texture copied/presented (its raw address).
+    /// The host texture copied (its address).
     target: usize,
-    /// Raw pointer identity of the ring slot texture.
-    key: usize,
-    texture: T,
-    /// For the HDR scene-snapshot path (`hdr2_begin`/`hdr2_end`), the
-    /// `(title_scene_addr, pre_hud_key)` that must have been submitted by
-    /// `before_scene_hud_draw` earlier in the same frame on the GPU
-    /// submission stream. `None` for SDR composite / HDR separate-layer paths.
-    scene_snap: Option<(usize, usize)>,
-    /// Present frame number assigned at submission (`0` while still pending).
-    frame: u64,
+    texture: ID3D12Resource,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct SubmittedSnap {
-    scene: usize,
-    key: usize,
-    frame: u64,
-}
-
+/// The copies recorded in lists not submitted yet, and those submitted and
+/// not presented yet, in submission order.
+static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-/// Number of HUDless textures in the ring (exceeds the 4–5 concurrent
-/// in-flight submissions observed with late submission + present queue).
-const HUD_RING: usize = 6;
-
-/// A copy handed to frame generation, holding an `Arc` lease until the
-/// generator's GPU work retires so its ring slot cannot be overwritten early.
-#[derive(Clone)]
-pub(crate) struct CopyLease<T = ID3D12Resource> {
-    pub(crate) texture: T,
-    _reading: Arc<()>,
-}
-
-pub(crate) type HudlessCopy = CopyLease<ID3D12Resource>;
-
-struct HudlessSlot<T> {
-    key: usize,
-    texture: T,
-    submitted_fence: u64,
-    reading: Arc<()>,
-}
 
 /// The textures the copies go to in turn (a present reads one while later
 /// lists may already be recorded), with their size and format.
-struct HudlessTextures<T> {
+struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    slots: [HudlessSlot<T>; HUD_RING],
+    textures: [ID3D12Resource; 4],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AcquireError {
-    AllocFailed,
-    RingBusy,
-}
+static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SubmitOutcome {
-    None,
-    Accepted,
-    RejectedMissingSnap,
-}
-
-struct PresentOutcome<T> {
-    lease: Option<CopyLease<T>>,
-    mismatched: u64,
-}
-
-fn slot_busy(finished: u64, submitted_fence: u64, reading: &Arc<()>, in_queue: bool) -> bool {
-    in_queue || Arc::strong_count(reading) > 1 || submitted_fence > finished
-}
-
-fn copy_spec(desc: &D3D12_RESOURCE_DESC) -> Option<([u32; 2], DXGI_FORMAT)> {
-    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && desc.DepthOrArraySize == 1
-        && desc.MipLevels == 1
-        && desc.SampleDesc.Count == 1;
-    let format = crate::host::swap_format(desc.Format).filter(|_| plain)?;
-    Some(([desc.Width as u32, desc.Height], format))
-}
-
-/// Ring, queue, and submission-correlation state for HUDless captures, kept
-/// generic over the texture handle so ring exhaustion, GPU-read leases,
-/// frame-number validation, and submission-order scene-snapshot correlation
-/// can be unit-tested without a hardware D3D12 device.
-struct HudlessRing<T> {
-    pending: Vec<Copied<T>>,
-    submitted: Vec<Copied<T>>,
-    textures: Option<HudlessTextures<T>>,
-    last_snap: Option<SubmittedSnap>,
-}
-
-impl<T> HudlessRing<T> {
-    const fn new() -> Self {
-        Self { pending: Vec::new(), submitted: Vec::new(), textures: None, last_snap: None }
-    }
-}
-
-impl<T: Clone> HudlessRing<T> {
-    fn acquire(
-        &mut self,
-        id: u64,
-        target: usize,
-        size: [u32; 2],
-        format: i32,
-        scene_snap: Option<(usize, usize)>,
-        finished: u64,
-        mut make_slot: impl FnMut() -> Option<(T, usize)>,
-    ) -> Result<T, AcquireError> {
-        if self.textures.as_ref().is_none_or(|t| t.size != size || t.format != format) {
-            let mut slots = Vec::with_capacity(HUD_RING);
-            for _ in 0..HUD_RING {
-                let Some((texture, key)) = make_slot() else {
-                    return Err(AcquireError::AllocFailed);
-                };
-                slots.push(HudlessSlot { key, texture, submitted_fence: 0, reading: Arc::new(()) });
-            }
-            let slots: [HudlessSlot<T>; HUD_RING] = slots.try_into().map_err(|_| AcquireError::AllocFailed)?;
-            self.textures = Some(HudlessTextures { size, format, slots });
-        }
-        self.pending.retain(|c| id.saturating_sub(c.id) < 16);
-        let slots = &self.textures.as_ref().ok_or(AcquireError::AllocFailed)?.slots;
-        let busy = |s: &HudlessSlot<T>| {
-            let in_queue = self.pending.iter().chain(self.submitted.iter()).any(|c| c.key == s.key);
-            slot_busy(finished, s.submitted_fence, &s.reading, in_queue)
-        };
-        for i in 0..HUD_RING {
-            let pick = (id as usize + i) % HUD_RING;
-            if !busy(&slots[pick]) {
-                let texture = slots[pick].texture.clone();
-                self.pending.push(Copied {
-                    id,
-                    target,
-                    key: slots[pick].key,
-                    texture: texture.clone(),
-                    scene_snap,
-                    frame: 0,
-                });
-                return Ok(texture);
-            }
-        }
-        Err(AcquireError::RingBusy)
-    }
-
-    fn discard(&mut self, id: u64) -> bool {
-        if id == 0 {
-            return false;
-        }
-        let Some(at) = self.pending.iter().position(|c| c.id == id) else {
-            return false;
-        };
-        self.pending.swap_remove(at);
-        true
-    }
-
-    fn submitted_scene_snap(&mut self, scene: usize, key: usize, frame: u64) {
-        self.last_snap = Some(SubmittedSnap { scene, key, frame });
-    }
-
-    fn submitted(&mut self, id: u64, frame: u64, started_fence: u64) -> SubmitOutcome {
-        if id == 0 {
-            return SubmitOutcome::None;
-        }
-        let Some(at) = self.pending.iter().position(|c| c.id == id) else {
-            return SubmitOutcome::None;
-        };
-        let mut copied = self.pending.swap_remove(at);
-        let key = copied.key;
-        // Mark the ring slot busy through this GPU submission even if we
-        // reject handing it to FG below (the GPU list still writes it).
-        if let Some(textures) = self.textures.as_mut() {
-            for slot in &mut textures.slots {
-                if slot.key == key {
-                    slot.submitted_fence = slot.submitted_fence.max(started_fence);
-                    break;
-                }
-            }
-        }
-        if let Some((req_scene, req_key)) = copied.scene_snap {
-            let snap = self.last_snap.take();
-            if snap != Some(SubmittedSnap { scene: req_scene, key: req_key, frame }) {
-                return SubmitOutcome::RejectedMissingSnap;
-            }
-        }
-        copied.frame = frame;
-        while self.submitted.len() >= 8 {
-            self.submitted.remove(0);
-        }
-        self.submitted.push(copied);
-        SubmitOutcome::Accepted
-    }
-
-    fn presented(&mut self, shown: usize, frame: u64, started_fence: u64) -> PresentOutcome<T> {
-        if self.last_snap.is_some_and(|s| s.frame <= frame) {
-            self.last_snap = None;
-        }
-        let mut matched: Option<Copied<T>> = None;
-        let mut mismatched: u64 = 0;
-        let mut keep = Vec::with_capacity(self.submitted.len());
-        for c in self.submitted.drain(..) {
-            if c.target == shown && c.frame == frame {
-                // Keep the newest submission for this target in this frame.
-                matched = Some(c);
-            } else if c.frame < frame {
-                // Stale copy from an earlier frame: never hand to FG.
-                mismatched += 1;
-            } else if c.target == shown {
-                // Future-frame copy on the same target: mismatch for this present.
-                mismatched += 1;
-                keep.push(c);
-            } else {
-                keep.push(c);
-            }
-        }
-        self.submitted = keep;
-        let lease = matched.map(|copy| {
-            let mut reading = None;
-            if let Some(textures) = self.textures.as_mut() {
-                for slot in &mut textures.slots {
-                    if slot.key == copy.key {
-                        slot.submitted_fence = slot.submitted_fence.max(started_fence);
-                        reading = Some(slot.reading.clone());
-                        break;
-                    }
-                }
-            }
-            CopyLease { texture: copy.texture, _reading: reading.unwrap_or_else(|| Arc::new(())) }
-        });
-        PresentOutcome { lease, mismatched }
-    }
-}
-
-static HUD_RING_STATE: Mutex<HudlessRing<ID3D12Resource>> = Mutex::new(HudlessRing::new());
-
-// Since the last debug line (every ten seconds): copies recorded, presents
-// tagged with one, presents with frame generation on that had none, composite
-// draws, those after a copy in their list, draws of other pipelines into a
-// presented texture, copies with no free texture.
+// Since the last line about it (every ten seconds): copies recorded,
+// presents tagged with one, presents with frame generation on that had
+// none, composite draws, those after a copy in their list, draws of other
+// pipelines into a presented texture, copies with no free texture.
 static HUD_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const HUD_COPIES: usize = 0;
 const HUD_TAGGED: usize = 1;
@@ -321,19 +106,6 @@ const HUD_COMPOSITES: usize = 3;
 const HUD_AGAIN: usize = 4;
 const HUD_OTHERS: usize = 5;
 const HUD_BUSY: usize = 6;
-
-// Since the last info line (every 60 seconds): tagged, missing, refused due to
-// frame-number mismatch, refused at submit for missing same-frame scene
-// snapshot, skipped because ring was busy, skipped for non-shader-read scene
-// layout, discarded pending entries on list reset/drop.
-static MIN_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-const MIN_TAGGED: usize = 0;
-const MIN_MISSING: usize = 1;
-const MIN_MISMATCHED_FRAME: usize = 2;
-const MIN_SNAP_MISSING: usize = 3;
-const MIN_RING_BUSY: usize = 4;
-const MIN_BAD_LAYOUT: usize = 5;
-const MIN_DISCARDED: usize = 6;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -427,7 +199,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         }
         return Seen::Composite;
     };
-    let Some(copy) = hudless_texture(texture, shown, id, None) else { return Seen::Composite };
+    let Some(copy) = hudless_texture(texture, id) else { return Seen::Composite };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
@@ -442,6 +214,10 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
+    let mut pending = lock(&HUD_PENDING);
+    pending.retain(|c| id.saturating_sub(c.id) < 16);
+    pending.push(Copied { id, target: shown, texture: copy });
+    drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -461,20 +237,20 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     Seen::Composite
 }
 
-/// Acquires one of the [`HUD_RING`] textures for copy `id` targeting `shown`
-/// (atomically pushing `Copied` into the pending queue so no concurrent
-/// recording can claim the same slot). Returns `None` if `target` is no plain
-/// 2D texture of a swap-chain format or all slots are still queued, in flight
-/// on the GPU, or leased to frame generation.
-fn hudless_texture(
-    target: &ID3D12Resource,
-    shown: usize,
-    id: u64,
-    scene_snap: Option<(usize, usize)>,
-) -> Option<ID3D12Resource> {
+/// One of the four textures the colour without the interface is copied to
+/// (the first of them, from `id` on, that no pending or submitted copy
+/// still names), made like `target` in the swap chain's format; `None` if
+/// `target` is no plain 2D texture of a format that is shown, or all four
+/// are in use.
+fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
-    let Some((size, format)) = copy_spec(&desc) else {
+    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1;
+    let format = crate::host::swap_format(desc.Format).filter(|_| plain);
+    let Some(format) = format else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -487,86 +263,82 @@ fn hudless_texture(
         }
         return None;
     };
-    let mut ours = desc;
-    ours.Format = format;
-    // A target too: under HDR output the colour without the interface
-    // is drawn into it ([`hdr_begin`]/[`hdr2_begin`]), not copied.
-    ours.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    ours.Alignment = 0;
-    let finished = crate::host::finished();
-    let mut ring = lock(&HUD_RING_STATE);
-    match ring.acquire(id, shown, size, format.0, scene_snap, finished, || {
-        let tex = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
-        let key = tex.as_raw() as usize;
-        Some((tex, key))
-    }) {
-        Ok(tex) => Some(tex),
-        Err(AcquireError::RingBusy) => {
-            drop(ring);
-            HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
-            MIN_COUNTS[MIN_RING_BUSY].fetch_add(1, Ordering::Relaxed);
-            None
+    let size = [desc.Width as u32, desc.Height];
+    let mut slot = lock(&HUD_TEXTURES);
+    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+        let mut ours = desc;
+        ours.Format = format;
+        // A target too: under HDR output the colour without the interface
+        // is drawn into it ([`hdr_begin`]), not copied.
+        ours.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ours.Alignment = 0;
+        let textures = (0..4)
+            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+            .collect::<Option<Vec<_>>>()?;
+        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
+        *slot = Some(HudlessTextures { size, format: format.0, textures });
+    }
+    let textures = &slot.as_ref()?.textures;
+    // A texture a copy still to be presented names is not written over.
+    let pending = lock(&HUD_PENDING);
+    let submitted = lock(&HUD_SUBMITTED);
+    let busy = |t: &ID3D12Resource| {
+        let at = t.as_raw() as usize;
+        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+    };
+    for i in 0..4 {
+        let pick = (id as usize + i) % 4;
+        if !busy(&textures[pick]) {
+            return Some(textures[pick].clone());
         }
-        Err(AcquireError::AllocFailed) => None,
     }
-}
-
-/// Discards a pending HUDless copy when its host list is reset or dropped
-/// without being submitted, immediately freeing its ring slot.
-pub(crate) fn discard(id: u64) {
-    if id == 0 {
-        return;
-    }
-    if lock(&HUD_RING_STATE).discard(id) {
-        MIN_COUNTS[MIN_DISCARDED].fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Records in GPU submission order that a host list executing
-/// [`before_scene_hud_draw`] for `scene` into snapshot texture `snap_key`
-/// was submitted during frame `frame`.
-pub(crate) fn submitted_scene_snap(scene: usize, snap_key: usize, frame: u64) {
-    lock(&HUD_RING_STATE).submitted_scene_snap(scene, snap_key, frame);
+    drop((pending, submitted));
+    HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
+    None
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
-/// is submitted during frame `frame` as submission `started_fence` (in GPU
-/// submission order, before the present that follows it).
-pub(crate) fn submitted(id: u64, frame: u64, started_fence: u64) {
+/// is submitted (in submission order, before the present that follows it).
+pub(crate) fn submitted(id: u64) {
     if id == 0 {
         return;
     }
-    if lock(&HUD_RING_STATE).submitted(id, frame, started_fence) == SubmitOutcome::RejectedMissingSnap {
-        MIN_COUNTS[MIN_SNAP_MISSING].fetch_add(1, Ordering::Relaxed);
+    let copied = {
+        let mut pending = lock(&HUD_PENDING);
+        let at = pending.iter().position(|c| c.id == id);
+        at.map(|i| pending.swap_remove(i))
+    };
+    if let Some(copied) = copied {
+        let mut submitted = lock(&HUD_SUBMITTED);
+        if submitted.len() >= 8 {
+            submitted.remove(0);
+        }
+        submitted.push(copied);
     }
 }
 
-/// At a present of host texture `shown` for present frame `frame`: registers
-/// `shown` in [`SHOWN`], refuses any entry whose submitted frame tag does not
-/// match `frame` (counting it), and returns a GPU-read lease on the newest
-/// same-frame copy for `shown`, if any. Called for every present, frame
-/// generation or not, so stale entries are never left for a later frame.
-pub(crate) fn presented(shown: &ID3D12Resource, frame: u64) -> Option<HudlessCopy> {
+/// At a present of host texture `shown`: it is one the title presents
+/// ([`SHOWN`]), and the first copy of it submitted since its last present,
+/// if any, is the frame's colour without the interface. Called for every
+/// present, frame generation or not: a copy is never left for a later
+/// frame's present to take.
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let started = crate::host::started();
-    let PresentOutcome { lease, mismatched } = lock(&HUD_RING_STATE).presented(shown_addr, frame, started);
-    if mismatched != 0 {
-        MIN_COUNTS[MIN_MISMATCHED_FRAME].fetch_add(mismatched, Ordering::Relaxed);
-    }
-    if lease.is_some() {
+    let mut submitted = lock(&HUD_SUBMITTED);
+    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+    submitted.retain(|c| c.target != shown_addr);
+    if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
-        MIN_COUNTS[MIN_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
-        MIN_COUNTS[MIN_MISSING].fetch_add(1, Ordering::Relaxed);
     }
-    let now = std::time::Instant::now();
-    // Every ten seconds (debug): detailed copy counts.
+    // Every ten seconds: where the copies stand.
     static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut report = lock(&REPORT);
+    let now = std::time::Instant::now();
     if report.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(10)) {
         *report = Some(now);
         drop(report);
@@ -582,36 +354,7 @@ pub(crate) fn presented(shown: &ID3D12Resource, frame: u64) -> Option<HudlessCop
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    // Every 60 seconds (info): frame-tag & synchronization health summary.
-    static MINUTE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let mut minute = lock(&MINUTE);
-    if minute.is_none() {
-        *minute = Some(now);
-    } else if minute.is_some_and(|last| now.duration_since(last) >= std::time::Duration::from_secs(60)) {
-        *minute = Some(now);
-        drop(minute);
-        let take = |n: usize| MIN_COUNTS[n].swap(0, Ordering::Relaxed);
-        let tagged = take(MIN_TAGGED);
-        let missing = take(MIN_MISSING);
-        let mismatched_frame = take(MIN_MISMATCHED_FRAME);
-        let snap_missing = take(MIN_SNAP_MISSING);
-        let ring_busy = take(MIN_RING_BUSY);
-        let bad_layout = take(MIN_BAD_LAYOUT);
-        let discarded = take(MIN_DISCARDED);
-        if tagged + missing + mismatched_frame + snap_missing + ring_busy + bad_layout + discarded > 0 {
-            tracing::info!(
-                tagged,
-                missing,
-                mismatched_frame,
-                snap_missing,
-                ring_busy,
-                bad_layout,
-                discarded,
-                "frame generation: hudless capture, last 60 s"
-            );
-        }
-    }
-    lease
+    first.map(|c| c.texture)
 }
 
 // ---------------------------------------------------------------------------
@@ -857,6 +600,7 @@ pub(crate) fn cleared_to(resource: This) -> Option<Cleared> {
 /// ([`hdr_begin`] to [`hdr_end`]).
 pub(crate) struct HdrRedraw {
     id: u64,
+    shown: usize,
     texture: ID3D12Resource,
     layer: std::sync::Arc<crate::resource::HostTexture>,
     layout: u32,
@@ -929,17 +673,15 @@ pub(crate) fn hdr_begin(
         hdr_refused("the interface layer is in no layout at the pass");
         return None;
     }
-    // Check format compatibility before claiming a ring slot.
+    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
+    let ours = hudless_texture(texture, id)?;
     // SAFETY: a live texture.
-    let target_desc = unsafe { texture.GetDesc() };
-    let (_, ours_format) = copy_spec(&target_desc)?;
+    let ours_format = unsafe { ours.GetDesc() }.Format;
     if ours_format != format {
         hdr_refused(&format!("the pass writes format {} and the copies are {}", format.0, ours_format.0));
         return None;
     }
     let saved = saved_texture(&layer_copy.texture)?;
-    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    let ours = hudless_texture(texture, shown, id, None)?;
     let l = &list.list;
     let whole = crate::barriers::WHOLE;
     use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_RENDER_TARGET, around, record_textures};
@@ -970,13 +712,13 @@ pub(crate) fn hdr_begin(
     }
     list.keep(&ours);
     list.keep(&saved);
-    Some(HdrRedraw { id, texture: ours, layer: layer_copy, layout, saved, rtv })
+    Some(HdrRedraw { id, shown, texture: ours, layer: layer_copy, layout, saved, rtv })
 }
 
 /// After the redraw of [`hdr_begin`]: the layer given back what the title
 /// left in it, ours back at rest, and the frame tagged with it.
 pub(crate) fn hdr_end(list: &HostList, redraw: HdrRedraw) {
-    let HdrRedraw { id, texture, layer, layout, saved, .. } = redraw;
+    let HdrRedraw { id, shown, texture, layer, layout, saved, .. } = redraw;
     let l = &list.list;
     use crate::barriers::{ACCESS_COPY_DEST, WHOLE, around, record_textures};
     let [to_write, write_back] = around(&layer.texture, WHOLE, layout, ACCESS_COPY_DEST);
@@ -998,6 +740,10 @@ pub(crate) fn hdr_end(list: &HostList, redraw: HdrRedraw) {
     // SAFETY: a live texture.
     let desc = unsafe { layer.texture.GetDesc() };
     list.hold(Box::new(layer));
+    let mut pending = lock(&HUD_PENDING);
+    pending.retain(|c| id.saturating_sub(c.id) < 16);
+    pending.push(Copied { id, target: shown, texture });
+    drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -1041,50 +787,23 @@ pub(crate) fn hdr_end(list: &HostList, redraw: HdrRedraw) {
 /// by `LARP_TRACE_HDR_UI`, every frame, with a plain-alpha blend state).
 pub(crate) const HUD_IN_SCENE_HDR: [&str; 2] = ["88f437208de70cbf", "6cf64d35bc433830"];
 
-/// The pre-interface snapshot texture kept at the HDR scene's own format,
-/// always resting in `D3D12_RESOURCE_STATE_COPY_SOURCE`:
-/// - `before_scene_hud_draw` transitions `COPY_SOURCE -> COPY_DEST`, copies
-///   from the scene texture, and transitions `COPY_DEST -> COPY_SOURCE`
-///   (flushing its write and serializing against any earlier read/write).
-/// - `hdr2_begin` reads it directly in `COPY_SOURCE` without needing to
-///   depend on CPU worker-thread recording order; same-frame freshness is
-///   enforced in GPU submission order by [`submitted_scene_snap`] / [`submitted`].
-struct SceneSnapSlot {
-    scene: usize,
-    key_desc: (u32, u32, i32),
-    texture: ID3D12Resource,
-}
+/// A copy of the HDR scene texture (title resource address, our texture)
+/// taken right before [`HUD_IN_SCENE_HDR`] draws into it this frame: the
+/// picture without the interface, for [`hdr2_begin`]. One at a time (the
+/// title draws its interface once a frame); replaced, not accumulated.
+static SCENE_SNAPSHOT: Mutex<Option<(usize, ID3D12Resource)>> = Mutex::new(None);
 
-static SCENE_SNAP_SLOT: Mutex<Option<SceneSnapSlot>> = Mutex::new(None);
+/// Textures kept at the HDR scene's own format (not the swap chain's,
+/// unlike [`SAVED`]/[`hudless_texture`]): `slot` 0 for the pre-interface
+/// snapshot, 1 for the title's own content saved across [`hdr2_begin`]'s
+/// swap. By (width, height, format); one of each at a time.
+static SCENE_COPIES: [Mutex<Option<(u32, u32, i32, ID3D12Resource)>>; 2] = [const { Mutex::new(None) }; 2];
 
-/// Scratch texture at the HDR scene's format holding the title's post-HUD
-/// scene across [`hdr2_begin`]..[`hdr2_end`], resting in `COPY_DEST`.
-static SCENE_SAVED: Mutex<Option<(u32, u32, i32, ID3D12Resource)>> = Mutex::new(None);
-
-fn scene_snap_texture(scene: usize, source: &ID3D12Resource) -> Option<ID3D12Resource> {
-    // SAFETY: a live texture.
-    let desc = unsafe { source.GetDesc() };
-    let key_desc = (desc.Width as u32, desc.Height, desc.Format.0);
-    let mut cell = lock(&SCENE_SNAP_SLOT);
-    if let Some(slot) = cell.as_mut()
-        && slot.key_desc == key_desc
-    {
-        slot.scene = scene;
-        return Some(slot.texture.clone());
-    }
-    let mut ours = desc;
-    ours.Flags = D3D12_RESOURCE_FLAG_NONE;
-    ours.Alignment = 0;
-    let made = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_SOURCE)?;
-    *cell = Some(SceneSnapSlot { scene, key_desc, texture: made.clone() });
-    Some(made)
-}
-
-fn scene_saved_texture(source: &ID3D12Resource) -> Option<ID3D12Resource> {
+fn scene_copy_texture(source: &ID3D12Resource, slot: usize) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { source.GetDesc() };
     let key = (desc.Width as u32, desc.Height, desc.Format.0);
-    let mut cell = lock(&SCENE_SAVED);
+    let mut cell = lock(&SCENE_COPIES[slot]);
     if let Some((w, h, f, t)) = cell.as_ref()
         && (*w, *h, *f) == key
     {
@@ -1098,13 +817,14 @@ fn scene_saved_texture(source: &ID3D12Resource) -> Option<ID3D12Resource> {
     Some(made)
 }
 
-/// Before a draw of `pipeline` into `target` alone (no depth): if the draw is
-/// the title's HDR interface compositor ([`HUD_IN_SCENE_HDR`]; `triangle`: one
-/// triangle, one instance) while the HDR capture is on ([`hdr_wanted`]), the
-/// target's current content (tonemapped scene, no interface yet) is copied into
-/// our `pre_hud` texture with full `COPY_SOURCE <-> COPY_DEST` synchronization
-/// and the host list is marked so [`submitted_scene_snap`] validates it in GPU
-/// submission order.
+/// Before a draw of `pipeline` into `target` alone (no depth): if `target`
+/// is the HDR scene texture and the draw is the title's interface compositor
+/// ([`HUD_IN_SCENE_HDR`]; `triangle`: one triangle, one instance) while the
+/// HDR capture is on ([`hdr_wanted`]) and [`hdr_output_layer`] has no layer
+/// to work with (the usual case for this title): the target's current
+/// content is copied into one of ours, recorded into `list` in front of the
+/// draw, kept until [`hdr2_begin`] at the title's HDR output pass or the
+/// next frame's own snapshot, whichever is first.
 pub(crate) fn before_scene_hud_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
     if !triangle || !hdr_wanted() {
         return;
@@ -1113,43 +833,20 @@ pub(crate) fn before_scene_hud_draw(list: &HostList, target: This, pipeline: &Ho
         return;
     }
     let Some(texture) = crate::resource::host_copy(target) else { return };
-    if texture.shape() != [1, 1, 1] {
+    let Some(copy) = scene_copy_texture(&texture.texture, 0) else { return };
+    let Some(layout) = list.layout_now(&texture) else {
         hdr_refused("the HDR scene texture has more than one subresource (LARP_FG_HUDLESS_HDR scene path)");
         return;
-    }
-    let Some(copy) = scene_snap_texture(target as usize, &texture.texture) else { return };
-    // Right before a render-target draw into `scene`, D3D12 requires `scene`
-    // to be in `LAYOUT_RENDER_TARGET`. Do not rely on `list.layout_now`, which
-    // falls back to the last submitted list's layout when an earlier unsubmitted
-    // worker list transitioned `scene` to `RENDER_TARGET`.
-    let [to, back] = crate::barriers::around(
-        &texture.texture,
-        crate::barriers::WHOLE,
-        crate::barriers::LAYOUT_RENDER_TARGET,
-        crate::barriers::ACCESS_COPY_SOURCE,
-    );
+    };
+    let [to, back] =
+        crate::barriers::around(&texture.texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-    // SAFETY: an open list; `scene` in copy-source layout; `copy` rests in
-    // `COPY_SOURCE`, transitioned to `COPY_DEST` for the write and back to
-    // `COPY_SOURCE` to flush caches before `hdr2_begin` reads it.
-    unsafe {
-        list.list.ResourceBarrier(&[crate::host::transition(
-            &copy,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        )]);
-        list.list.CopyResource(&copy, &texture.texture);
-        list.list.ResourceBarrier(&[crate::host::transition(
-            &copy,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
-    }
+    // SAFETY: an open list; the scene in a copy-source layout here; ours a
+    // copy's destination, of the scene's own size and format.
+    unsafe { list.list.CopyResource(&copy, &texture.texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    let copy_key = copy.as_raw() as usize;
     list.keep(&copy);
-    list.hold(Box::new(texture.clone()));
-    list.mark_scene_snap(target as usize, copy_key);
+    *lock(&SCENE_SNAPSHOT) = Some((target as usize, copy));
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
         // SAFETY: a live texture.
@@ -1169,6 +866,7 @@ pub(crate) fn before_scene_hud_draw(list: &HostList, target: This, pipeline: &Ho
 /// interface.
 pub(crate) struct Hdr2Redraw {
     id: u64,
+    shown: usize,
     texture: ID3D12Resource,
     scene: ID3D12Resource,
     scene_layout: u32,
@@ -1179,13 +877,14 @@ pub(crate) struct Hdr2Redraw {
 
 /// Right after the title's HDR output pass into presented title texture
 /// `target` (format `format` by its view), reading HDR scene texture
-/// `scene`: if [`before_scene_hud_draw`] has registered a pre-HUD snapshot
-/// texture for `scene`, swaps `scene` for that snapshot (`pre_hud`, already in
-/// `COPY_SOURCE`), readies a ring HUDless texture ([`Hdr2Redraw::rtv`]) for the
-/// redraw, and restores `scene` in [`hdr2_end`]. Same-frame freshness is
-/// enforced in GPU submission order by [`submitted_scene_snap`] / [`submitted`];
-/// any frame where no fresh snapshot was submitted before this pass is refused
-/// cleanly and hands FG no HUDless texture for that frame.
+/// `scene`: if [`before_scene_hud_draw`] saved a copy of `scene` from before
+/// the interface this frame, the scene is saved as the title left it (with
+/// the interface) and put back to that copy, a hudless texture of ours is
+/// readied as the only target ([`Hdr2Redraw::rtv`]) for the caller to draw
+/// the same draw again into (same pipeline, same root arguments: the scene
+/// view it reads is the same descriptor, now naming our swapped-in
+/// content), then [`hdr2_end`] puts the scene back as the title left it.
+/// `None`: nothing recorded (no snapshot this frame, or a mismatch).
 pub(crate) fn hdr2_begin(list: &HostList, target: This, format: DXGI_FORMAT, scene: This) -> Option<Hdr2Redraw> {
     if list.hudless() != 0 {
         HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
@@ -1195,18 +894,14 @@ pub(crate) fn hdr2_begin(list: &HostList, target: This, format: DXGI_FORMAT, sce
     let texture = crate::resource::host_resource(target)?;
     let shown = texture.as_raw() as usize;
     let scene_copy = crate::resource::host_copy(scene)?;
-    let scene_texture = scene_copy.texture.clone();
-    // SAFETY: a live texture.
-    let scene_desc = unsafe { scene_texture.GetDesc() };
-    let scene_key_desc = (scene_desc.Width as u32, scene_desc.Height, scene_desc.Format.0);
     let pre_hud = {
-        let snap = lock(&SCENE_SNAP_SLOT);
+        let snap = lock(&SCENE_SNAPSHOT);
         match snap.as_ref() {
-            Some(slot) if slot.scene == scene as usize && slot.key_desc == scene_key_desc => slot.texture.clone(),
+            Some((addr, copy)) if *addr == scene as usize => copy.clone(),
             _ => {
                 drop(snap);
                 hdr_refused(
-                    "no snapshot of the HDR scene texture was registered before its interface draw \
+                    "no snapshot of the HDR scene texture was taken before its interface draw this frame \
                      (LARP_FG_HUDLESS_HDR scene path)",
                 );
                 return None;
@@ -1214,34 +909,28 @@ pub(crate) fn hdr2_begin(list: &HostList, target: This, format: DXGI_FORMAT, sce
         }
     };
     let Some(layout) = list.layout_now(&scene_copy) else {
-        MIN_COUNTS[MIN_BAD_LAYOUT].fetch_add(1, Ordering::Relaxed);
         hdr_refused("the HDR scene texture has more than one subresource at the output pass");
         return None;
     };
-    if !crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) {
-        MIN_COUNTS[MIN_BAD_LAYOUT].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
-    // Check format compatibility before claiming a ring slot.
+    let scene_texture = scene_copy.texture.clone();
+    let scene_saved = scene_copy_texture(&scene_texture, 1)?;
+    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
+    let ours = hudless_texture(texture, id)?;
+    // (`texture` is `&ID3D12Resource`, as `hudless_texture` wants.)
     // SAFETY: a live texture.
-    let target_desc = unsafe { texture.GetDesc() };
-    let (_, ours_format) = copy_spec(&target_desc)?;
+    let ours_format = unsafe { ours.GetDesc() }.Format;
     if ours_format != format {
         hdr_refused(&format!("the pass writes format {} and the copies are {}", format.0, ours_format.0));
         return None;
     }
-    let scene_saved = scene_saved_texture(&scene_texture)?;
-    let pre_hud_key = pre_hud.as_raw() as usize;
-    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    let ours = hudless_texture(texture, shown, id, Some((scene as usize, pre_hud_key)))?;
     let l = &list.list;
     let whole = crate::barriers::WHOLE;
     use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, around, record_textures};
     let [to_read, read_back] = around(&scene_texture, whole, layout, ACCESS_COPY_SOURCE);
     let [to_write, write_back] = around(&scene_texture, whole, layout, ACCESS_COPY_DEST);
-    // SAFETY: an open list; `scene_texture` in valid shader-read `layout`,
-    // `pre_hud` at rest in `COPY_SOURCE` (flushed by `before_scene_hud_draw`),
-    // `scene_saved` and `ours` at rest in `COPY_DEST`.
+    // SAFETY: an open list; the scene in `layout` here (the list's own
+    // record of it), taken to each use's layout and back; ours at rest as
+    // copies' destinations.
     unsafe {
         record_textures(l, std::slice::from_ref(&to_read));
         l.CopyResource(&scene_saved, &scene_texture);
@@ -1264,15 +953,14 @@ pub(crate) fn hdr2_begin(list: &HostList, target: This, format: DXGI_FORMAT, sce
     list.keep(&ours);
     list.keep(&pre_hud);
     list.keep(&scene_saved);
-    list.hold(Box::new(scene_copy));
-    Some(Hdr2Redraw { id, texture: ours, scene: scene_texture, scene_layout: layout, scene_saved, rtv })
+    Some(Hdr2Redraw { id, shown, texture: ours, scene: scene_texture, scene_layout: layout, scene_saved, rtv })
 }
 
 /// After the redraw of [`hdr2_begin`]: the HDR scene texture given back what
-/// the title left in it, and the host list tagged with the hudless capture id
-/// for submission-order validation ([`submitted`]).
+/// the title left in it, the frame tagged with the hudless texture, and the
+/// snapshot cleared (one use; [`before_scene_hud_draw`] makes the next).
 pub(crate) fn hdr2_end(list: &HostList, redraw: Hdr2Redraw) {
-    let Hdr2Redraw { id, texture, scene, scene_layout, scene_saved, .. } = redraw;
+    let Hdr2Redraw { id, shown, texture, scene, scene_layout, scene_saved, .. } = redraw;
     let l = &list.list;
     use crate::barriers::{ACCESS_COPY_DEST, WHOLE, around, record_textures};
     let [to_write, write_back] = around(&scene, WHOLE, scene_layout, ACCESS_COPY_DEST);
@@ -1291,6 +979,11 @@ pub(crate) fn hdr2_end(list: &HostList, redraw: Hdr2Redraw) {
             D3D12_RESOURCE_STATE_COPY_DEST,
         )]);
     }
+    *lock(&SCENE_SNAPSHOT) = None;
+    let mut pending = lock(&HUD_PENDING);
+    pending.retain(|c| id.saturating_sub(c.id) < 16);
+    pending.push(Copied { id, target: shown, texture });
+    drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -1300,236 +993,5 @@ pub(crate) fn hdr2_end(list: &HostList, redraw: Hdr2Redraw) {
              output pass again, its scene input swapped for the picture from before the interface draw directly \
              into it (LARP_FG_HUDLESS_HDR scene path, first time)"
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER;
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
-        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
-    };
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct FakeTex {
-        key: usize,
-        size: [u32; 2],
-    }
-
-    struct FakeAlloc {
-        next_key: usize,
-    }
-
-    impl FakeAlloc {
-        fn new() -> Self {
-            Self { next_key: 100 }
-        }
-        fn make(&mut self, size: [u32; 2]) -> (FakeTex, usize) {
-            let key = self.next_key;
-            self.next_key += 1;
-            (FakeTex { key, size }, key)
-        }
-    }
-
-    #[test]
-    fn ring_never_overwrites_leased_or_in_flight_slot() {
-        let mut ring = HudlessRing::new();
-        let mut alloc = FakeAlloc::new();
-        let size = [3840, 2160];
-        let target = 0xA03C_860usize;
-
-        // Present HUD_RING frames while FG still holds leases (GPU not finished).
-        let mut leases = Vec::new();
-        for f in 1..=(HUD_RING as u64) {
-            let tex = ring
-                .acquire(f, target, size, 24, None, 0, || Some(alloc.make(size)))
-                .expect("free slot");
-            assert_eq!(ring.submitted(f, f, f), SubmitOutcome::Accepted);
-            let out = ring.presented(target, f, f);
-            assert_eq!(out.mismatched, 0);
-            let lease = out.lease.expect("leased");
-            assert_eq!(lease.texture.key, tex.key);
-            leases.push(lease);
-        }
-
-        // All HUD_RING slots are actively leased to FG -> next acquire MUST refuse.
-        let busy = ring.acquire(
-            HUD_RING as u64 + 1,
-            target,
-            size,
-            24,
-            None,
-            HUD_RING as u64,
-            || Some(alloc.make(size)),
-        );
-        assert_eq!(busy, Err(AcquireError::RingBusy));
-
-        // Dropping lease 0 while GPU fence has NOT yet passed its submission (fence 1 > finished 0)
-        // must STILL keep slot 0 busy.
-        let freed_key = leases[0].texture.key;
-        leases.remove(0);
-        let still_in_flight = ring.acquire(
-            HUD_RING as u64 + 2,
-            target,
-            size,
-            24,
-            None,
-            0,
-            || Some(alloc.make(size)),
-        );
-        assert_eq!(still_in_flight, Err(AcquireError::RingBusy));
-
-        // Once GPU fence passes submission 1, slot 0 becomes reusable.
-        let reused = ring
-            .acquire(HUD_RING as u64 + 3, target, size, 24, None, 1, || Some(alloc.make(size)))
-            .expect("slot 0 reusable after lease drop and fence completion");
-        assert_eq!(reused.texture_key(), freed_key);
-    }
-
-    impl FakeTex {
-        fn texture_key(&self) -> usize {
-            self.key
-        }
-    }
-
-    #[test]
-    fn frame_tag_check_refuses_stale_and_future_entries_and_counts_them() {
-        let mut ring = HudlessRing::new();
-        let mut alloc = FakeAlloc::new();
-        let size = [3840, 2160];
-        let target = 0xA03C_860usize;
-
-        // Frame 10 submitted, never presented -> Frame 12 presents same target with no fresh capture.
-        let _ = ring.acquire(1, target, size, 24, None, 0, || Some(alloc.make(size))).unwrap();
-        assert_eq!(ring.submitted(1, 10, 10), SubmitOutcome::Accepted);
-
-        let out = ring.presented(target, 12, 12);
-        assert!(out.lease.is_none(), "stale frame 10 entry must never be handed to frame 12");
-        assert_eq!(out.mismatched, 1);
-
-        // Future-tagged entry (frame 15) on same target must be refused for frame 14 and counted,
-        // while remaining available for frame 15.
-        let tex15 = ring.acquire(2, target, size, 24, None, 10, || Some(alloc.make(size))).unwrap();
-        assert_eq!(ring.submitted(2, 15, 15), SubmitOutcome::Accepted);
-
-        let out14 = ring.presented(target, 14, 14);
-        assert!(out14.lease.is_none());
-        assert_eq!(out14.mismatched, 1);
-
-        let out15 = ring.presented(target, 15, 15);
-        assert_eq!(out15.mismatched, 0);
-        assert_eq!(out15.lease.unwrap().texture.key, tex15.key);
-    }
-
-    #[test]
-    fn same_frame_duplicate_selects_newest_copy() {
-        let mut ring = HudlessRing::new();
-        let mut alloc = FakeAlloc::new();
-        let size = [3840, 2160];
-        let target = 0xA03C_860usize;
-
-        let older = ring.acquire(1, target, size, 24, None, 0, || Some(alloc.make(size))).unwrap();
-        let newer = ring.acquire(2, target, size, 24, None, 0, || Some(alloc.make(size))).unwrap();
-        assert_ne!(older.key, newer.key);
-        assert_eq!(ring.submitted(1, 5, 5), SubmitOutcome::Accepted);
-        assert_eq!(ring.submitted(2, 5, 6), SubmitOutcome::Accepted);
-
-        let out = ring.presented(target, 5, 6);
-        assert_eq!(out.mismatched, 0);
-        assert_eq!(out.lease.unwrap().texture.key, newer.key);
-    }
-
-    #[test]
-    fn scene_snap_requires_fresh_same_frame_submission() {
-        let mut ring = HudlessRing::new();
-        let mut alloc = FakeAlloc::new();
-        let size = [3840, 2160];
-        let target = 0xA03C_860usize;
-        let scene = 0xD55D_F230usize;
-        let snap_key = 0x5AA0_0001usize;
-
-        // Case 1: HDR_OUTPUT recorded BEFORE HUD_IN_SCENE_HDR on CPU (parallel workers),
-        // then submitted in GPU order (HUD first, HDR_OUTPUT second) in Frame 20 -> ACCEPTED.
-        let tex20 = ring
-            .acquire(1, target, size, 24, Some((scene, snap_key)), 0, || Some(alloc.make(size)))
-            .unwrap();
-        ring.submitted_scene_snap(scene, snap_key, 20);
-        assert_eq!(ring.submitted(1, 20, 20), SubmitOutcome::Accepted);
-        let out20 = ring.presented(target, 20, 20);
-        assert_eq!(out20.mismatched, 0);
-        assert_eq!(out20.lease.unwrap().texture.key, tex20.key);
-
-        // Case 2: No scene snapshot submitted in Frame 21 -> REJECTED (FG gets None, never Frame 20's).
-        let _ = ring
-            .acquire(2, target, size, 24, Some((scene, snap_key)), 20, || Some(alloc.make(size)))
-            .unwrap();
-        assert_eq!(ring.submitted(2, 21, 21), SubmitOutcome::RejectedMissingSnap);
-        assert!(ring.presented(target, 21, 21).lease.is_none());
-
-        // Case 3: Scene snapshot submitted in Frame 22 without HDR_OUTPUT, then Frame 23 runs HDR_OUTPUT
-        // without a Frame 23 snapshot -> stale Frame 22 snapshot expired/mismatched -> REJECTED.
-        ring.submitted_scene_snap(scene, snap_key, 22);
-        let _ = ring.presented(target, 22, 22);
-        let _ = ring
-            .acquire(3, target, size, 24, Some((scene, snap_key)), 22, || Some(alloc.make(size)))
-            .unwrap();
-        assert_eq!(ring.submitted(3, 23, 23), SubmitOutcome::RejectedMissingSnap);
-        assert!(ring.presented(target, 23, 23).lease.is_none());
-
-        // Case 4: Wrong scene address or wrong snapshot key in same frame -> REJECTED.
-        ring.submitted_scene_snap(scene + 0x100, snap_key, 24);
-        let _ = ring
-            .acquire(4, target, size, 24, Some((scene, snap_key)), 23, || Some(alloc.make(size)))
-            .unwrap();
-        assert_eq!(ring.submitted(4, 24, 24), SubmitOutcome::RejectedMissingSnap);
-        assert!(ring.presented(target, 24, 24).lease.is_none());
-    }
-
-    #[test]
-    fn discard_releases_pending_slot_immediately() {
-        let mut ring = HudlessRing::new();
-        let mut alloc = FakeAlloc::new();
-        let size = [3840, 2160];
-        let target = 0xA03C_860usize;
-
-        for i in 1..=(HUD_RING as u64) {
-            let _ = ring.acquire(i, target, size, 24, None, 0, || Some(alloc.make(size))).unwrap();
-        }
-        assert_eq!(
-            ring.acquire(HUD_RING as u64 + 1, target, size, 24, None, 0, || Some(alloc.make(size))),
-            Err(AcquireError::RingBusy)
-        );
-        assert!(ring.discard(1));
-        assert!(!ring.discard(1));
-        assert!(ring.acquire(HUD_RING as u64 + 2, target, size, 24, None, 0, || Some(alloc.make(size))).is_ok());
-    }
-
-    #[test]
-    fn copy_spec_accepts_plain_swap_formats_and_rejects_invalid_descs() {
-        let plain = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 3840,
-            Height: 2160,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R10G10B10A2_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        assert_eq!(copy_spec(&plain), Some(([3840, 2160], DXGI_FORMAT_R10G10B10A2_UNORM)));
-        assert_eq!(
-            copy_spec(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, ..plain }),
-            Some(([3840, 2160], DXGI_FORMAT_R8G8B8A8_UNORM))
-        );
-        assert_eq!(
-            copy_spec(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..plain }),
-            Some(([3840, 2160], DXGI_FORMAT_R16G16B16A16_FLOAT))
-        );
-        assert_eq!(copy_spec(&D3D12_RESOURCE_DESC { MipLevels: 2, ..plain }), None);
-        assert_eq!(copy_spec(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..plain }), None);
-        assert_eq!(copy_spec(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..plain }), None);
-        assert_eq!(copy_spec(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_FLOAT, ..plain }), None);
     }
 }

@@ -393,61 +393,26 @@ impl Context {
         // of the dispatch below, and encode its generated picture back
         // into the title's real output after.
         let bridged = if self.bridge {
-            fsrfg_hdr::textures(f.size).and_then(|(input, output)| {
-                if !fsrfg_hdr::decode(list, f.picture, &input) {
-                    return None;
-                }
-                // SAFETY: an open list; our texture, which this module always
-                // leaves in the unordered-access state outside this very call.
-                unsafe {
-                    list.ResourceBarrier(&[fsrfg_hdr::barrier(
-                        &input,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
-                }
-                // Bridge a PQ HDR10 HUDless texture into linear scRGB too, so
-                // FSR FG sees matching format, transfer curve and primaries
-                // between `picture` and `hudless`. Never hand a PQ texture to
-                // an scRGB context if decoding fails or the format disagrees.
-                let bridged_hudless = f.hudless.and_then(|h| {
-                    // SAFETY: a live resource.
-                    let desc = unsafe { h.GetDesc() };
-                    if desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM && [desc.Width as u32, desc.Height] == f.size {
-                        let dst = fsrfg_hdr::hudless_texture(f.size)?;
-                        if !fsrfg_hdr::decode(list, h, &dst) {
-                            return None;
-                        }
-                        // SAFETY: as above.
-                        unsafe {
-                            list.ResourceBarrier(&[fsrfg_hdr::barrier(
-                                &dst,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            )]);
-                        }
-                        Some(dst)
-                    } else {
-                        None
+            fsrfg_hdr::textures(f.size).inspect(|(input, _)| {
+                if fsrfg_hdr::decode(list, f.picture, input) {
+                    // SAFETY: an open list; our texture, which this
+                    // module always leaves in the unordered-access
+                    // state outside this very call.
+                    unsafe {
+                        list.ResourceBarrier(&[fsrfg_hdr::barrier(
+                            input,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
                     }
-                });
-                Some((input, output, bridged_hudless))
+                }
             })
         } else {
             None
         };
-        let (picture, output_texture, format, hudless_resource) = match &bridged {
-            Some((input, output, bridged_hudless)) => {
-                let h = bridged_hudless.as_ref().or_else(|| {
-                    f.hudless.filter(|t| {
-                        // SAFETY: a live resource.
-                        let d = unsafe { t.GetDesc() };
-                        d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && [d.Width as u32, d.Height] == f.size
-                    })
-                });
-                (input, output, DXGI_FORMAT_R16G16B16A16_FLOAT, h)
-            }
-            None => (f.picture, f.output, f.format, f.hudless),
+        let (picture, output_texture, format) = match &bridged {
+            Some((input, output)) => (input, output, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            None => (f.picture, f.output, f.format),
         };
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
@@ -458,7 +423,7 @@ impl Context {
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
             allow_async: false,
-            hudless: hudless_resource.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
+            hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
             rect,
@@ -522,26 +487,18 @@ impl Context {
         if result != OK {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
-        if let Some((input, output, bridged_hudless)) = &bridged {
-            // SAFETY: an open list; ours, left as the dispatch above
-            // left them (the input(s) in the shader-read state this fn put
-            // them in; the output, FidelityFX's own write, unordered
-            // access): encode output into the title's real output, then
+        if let Some((input, output)) = &bridged {
+            // SAFETY: an open list; both ours, left as the dispatch above
+            // left them (the input in the shader-read state this fn put
+            // it in; the output, FidelityFX's own write, unordered
+            // access): decode them into the title's real output, then
             // put each back to the state this module always keeps it in
             // between calls.
             unsafe {
-                let mut barriers = vec![
+                list.ResourceBarrier(&[
                     fsrfg_hdr::barrier(input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     fsrfg_hdr::barrier(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                ];
-                if let Some(h) = bridged_hudless {
-                    barriers.push(fsrfg_hdr::barrier(
-                        h,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    ));
-                }
-                list.ResourceBarrier(&barriers);
+                ]);
             }
             fsrfg_hdr::encode(list, output, f.output);
             // SAFETY: as above: back to unordered access, as this
