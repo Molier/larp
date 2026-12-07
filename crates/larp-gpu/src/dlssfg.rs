@@ -1261,6 +1261,9 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// [`crate::hudless::take_bars`]' output, kept across presents: the
+    /// cinematic bars' rectangles are rewritten into it each frame.
+    bars: Vec<windows::Win32::Foundation::RECT>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1298,6 +1301,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            bars: Vec::new(),
         })
     }
 
@@ -2089,9 +2093,6 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
-    // The rectangles the hero composite's scissor left unwritten (a
-    // cinematic's bars), for the frames generated from it.
-    let bars = crate::hudless::take_bars(shown.texture.as_raw() as usize, size);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -2105,6 +2106,11 @@ pub(crate) fn present(
     }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
+    // The rectangles the hero composite's scissor left unwritten (a
+    // cinematic's bars), for the frames generated from it — rewritten
+    // into the buffer `p` keeps across presents.
+    let mut bars = std::mem::take(&mut p.bars);
+    crate::hudless::take_bars(shown.texture.as_raw() as usize, size, &mut bars);
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
@@ -2390,6 +2396,7 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    p.bars = bars;
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
