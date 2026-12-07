@@ -38,7 +38,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -58,6 +60,7 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -160,12 +163,22 @@ const _: () = {
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
 pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+    flags_with(depth_inverted, vectors_jittered, vectors_at_output, picture, crate::hdr::hdr_active())
+}
+
+fn flags_with(
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    picture: DXGI_FORMAT,
+    hdr_active: bool,
+) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
-        (hdr(picture), HIGH_DYNAMIC_RANGE),
+        (hdr_with(picture, hdr_active), HIGH_DYNAMIC_RANGE),
     ] {
         if on {
             flags |= flag;
@@ -174,11 +187,24 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
-fn hdr(picture: DXGI_FORMAT) -> bool {
+/// Whether `picture` is high dynamic range: half-float linear scRGB, or 10-bit
+/// PQ HDR10 when `LARP_HDR=1` is active on the swap chain.
+fn hdr_with(picture: DXGI_FORMAT, hdr_active: bool) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+        || (hdr_active && picture == DXGI_FORMAT_R10G10B10A2_UNORM)
+}
+
+/// FidelityFX backbuffer transfer function and luminance range in nits.
+fn transfer_and_luminance(format: DXGI_FORMAT, hdr_active: bool) -> (u32, [f32; 2]) {
+    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
+        // as they are in the runtime's linear colour.
+        (TRANSFER_SCRGB, [0.0, 80.0])
+    } else if hdr_active && format == DXGI_FORMAT_R10G10B10A2_UNORM {
+        (TRANSFER_PQ, [0.0, 10_000.0])
+    } else {
+        (TRANSFER_SRGB, [0.0, 0.0])
+    }
 }
 
 /// A frame generation context of the runtime's.
@@ -355,7 +381,7 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        let (transfer, luminance) = transfer_and_luminance(f.format, crate::hdr::hdr_active());
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -363,10 +389,8 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            transfer,
+            luminance,
             rect,
             frame,
         };
@@ -376,5 +400,25 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    use super::*;
+
+    #[test]
+    fn fsrfg_hdr_flags_and_transfer_cover_sdr_pq_and_scrgb() {
+        assert_eq!(flags_with(false, false, false, DXGI_FORMAT_R8G8B8A8_UNORM, false) & HIGH_DYNAMIC_RANGE, 0);
+        assert_eq!(flags_with(false, false, false, DXGI_FORMAT_R10G10B10A2_UNORM, false) & HIGH_DYNAMIC_RANGE, 0);
+        assert_ne!(flags_with(false, false, false, DXGI_FORMAT_R10G10B10A2_UNORM, true) & HIGH_DYNAMIC_RANGE, 0);
+        assert_ne!(flags_with(false, false, false, DXGI_FORMAT_R16G16B16A16_FLOAT, false) & HIGH_DYNAMIC_RANGE, 0);
+
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R8G8B8A8_UNORM, true), (TRANSFER_SRGB, [0.0, 0.0]));
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, false), (TRANSFER_SRGB, [0.0, 0.0]));
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true), (TRANSFER_PQ, [0.0, 10_000.0]));
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT, false), (TRANSFER_SCRGB, [0.0, 80.0]));
     }
 }
