@@ -369,3 +369,7 @@ See the latest run below this line once added (filled in after staging if Bosie 
     (`LARP_RESET_SETTLE=0` off). Why: quality switch mid-game -> 17.7 GB of 16.3 GB, stuck at ~5 fps (ab/upscale-switch-55d4573.log).
     Cause (old resources alive during the rebuild) is code reasoning, unproven until a logged switch.
 - next.env: LARP_PROMPTS=xbox only (recomposite test dropped). Log at start: interface layer captured (first time).
+
+## 2026-12-07 17:24 — play-next 3bf0473 (installed, launched)
+- Added 743891c (Gemini Neon, fg-ui-layer2): Pass 1 UI layer + HDR hudless paired at submission (title records frames on parallel lists; #2294 ring wiped/rejected the next frame's snapshot, 15-45% of frames fell back). Diff fallback removed in HDR10 exact mode; a frame without a pair skips generation instead. 60 s line now has disjoint buckets.
+- Upstream main / #2038 / #2634 conflict (host.rs, pipeline/blobs.rs, env docs): not merged yet.
