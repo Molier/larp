@@ -2727,6 +2727,11 @@ pub(crate) struct HostList {
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    /// The HDR pre-interface scene snapshot this list recorded
+    /// (`crate::hudless::before_scene_hud_draw`): title scene resource address
+    /// (0: none) and our snapshot texture key, taken at submission.
+    scene_snap_target: std::sync::atomic::AtomicUsize,
+    scene_snap_key: std::sync::atomic::AtomicUsize,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -2768,6 +2773,15 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        let id = *self.hudless.get_mut();
+        if id != 0 {
+            crate::hudless::discard(id);
+        }
+    }
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -7209,6 +7223,8 @@ impl Host {
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                scene_snap_target: std::sync::atomic::AtomicUsize::new(0),
+                scene_snap_key: std::sync::atomic::AtomicUsize::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -10481,9 +10497,13 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(list.list.cast().ok());
-                // Frame generation's colour without the interface: a copy this list recorded
-                // before the title's interface composite is the frame's (`crate::hudless`).
-                crate::hudless::submitted(list.take_hudless());
+                // Frame generation's colour without the interface: a scene snapshot or copy
+                // this list recorded is correlated in GPU submission order (`crate::hudless`).
+                let hud_frame = crate::queue::presented() + 1;
+                if let Some((scene, snap_key)) = list.take_scene_snap() {
+                    crate::hudless::submitted_scene_snap(scene, snap_key, hud_frame);
+                }
+                crate::hudless::submitted(list.take_hudless(), hud_frame, this_submission);
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -11374,7 +11394,8 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
+        crate::hudless::discard(self.take_hudless());
+        let _ = self.take_scene_snap();
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -11885,6 +11906,23 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    /// An HDR pre-interface scene snapshot was recorded into this list
+    /// (`crate::hudless::before_scene_hud_draw`), taken at submission.
+    pub(crate) fn mark_scene_snap(&self, scene: usize, snap_key: usize) {
+        self.scene_snap_key.store(snap_key, Ordering::Relaxed);
+        self.scene_snap_target.store(scene, Ordering::Release);
+    }
+
+    /// As [`HostList::mark_scene_snap`], taken.
+    pub(crate) fn take_scene_snap(&self) -> Option<(usize, usize)> {
+        let scene = self.scene_snap_target.swap(0, Ordering::Acquire);
+        if scene == 0 {
+            return None;
+        }
+        let snap_key = self.scene_snap_key.swap(0, Ordering::Relaxed);
+        Some((scene, snap_key))
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -14986,6 +15024,7 @@ impl Host {
                 picture_format,
                 format,
                 read_now,
+                frame,
             )
         {
             p.meter.frame(p.hwnd);
@@ -17023,6 +17062,8 @@ pub(crate) mod pix_test_support {
             card_reads: Mutex::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
+            scene_snap_target: std::sync::atomic::AtomicUsize::new(0),
+            scene_snap_key: std::sync::atomic::AtomicUsize::new(0),
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),

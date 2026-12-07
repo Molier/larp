@@ -1133,7 +1133,7 @@ pub fn on_present(hook: fn()) {
 
 /// Frames presented so far ([`FRAMES`]).
 pub(crate) fn presented() -> u64 {
-    FRAMES.load(Ordering::Relaxed)
+    FRAMES.load(Ordering::Acquire)
 }
 
 /// Shows the planes' first resources in our window, the others laid over
@@ -1179,7 +1179,7 @@ extern "system" fn present(
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
-    let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let frame = FRAMES.fetch_add(1, Ordering::AcqRel) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {
