@@ -2,6 +2,173 @@
 
 One entry per staged build on `play-next`. Newest on top.
 
+**Policy, effective this entry**: `play-next` tracks `upstream/main` + `upstream/linux-test`
++ our own commits. `linux-test` lags `main` (currently ~43 commits; 196 of upstream's 200
+merged PRs land on `main` first), so from now on every session merges `upstream/main` as
+well as `linux-test`, not `linux-test` alone.
+
+## 2026-12-07 — 8cd260e (merge: v1.2.3-linux.1 + upstream/main; 2 AMD cherry-picks)
+
+- **Merge 1 — tag `v1.2.3-linux.1`** (`2de66e0`, 75 commits over `v1.2.3`: Linux launcher
+  and FSR4 scripts) into `play-next` (`--no-ff`, merge commit `030f28f`).
+  - **Conflict** (1): `crates/larp-gpu/src/hudless.rs` — our `Seen::Composite` return-type
+    refactor of `before_target_draw` vs. upstream's unrelated re-addition of a
+    `crate::cardzones::own(list, CARD_COPY)` call in the same spot. Kept our return type,
+    restored upstream's `cardzones::own` call (a real card-timing feature, not dead code:
+    `CARD_COPY` was already defined and otherwise unused).
+  - `crates/larp-gpu/src/mips.rs`, `linux/*` scripts: no conflict, auto-merged; our
+    no-default-cap `kept_limit` and upstream's Linux scripts both landed intact.
+  - Build + `cargo test -p larp-shader` (36 passed, 4 ignored) green before proceeding.
+
+- **Merge 2 — `upstream/main`** (latest, fetched; 43 commits ahead of the prior base) into
+  `play-next` (`--no-ff`, merge commit `cd96dcf`).
+  - `crates/larp-gpu/src/mips.rs` auto-merged with **no conflict**: confirmed upstream
+    `main`'s `kept_limit` is unchanged from the original `#1256` default
+    (`cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))`); the open branch
+    `upstream/agent/mips-kept-queue-20261207` (2 commits ahead of `main`) only adds a
+    retirement-FIFO pruning optimization and a test, it does not touch `kept_limit` either.
+    Our no-default-cap fix (`9d2396f`) stands untouched.
+  - **Conflicts (5), all resolved by combining (two unrelated additions in the same spot)
+    or taking the newer/more complete side**:
+    - `crates/larp-gpu/src/host.rs`, spot 1 — our `is_uma_if_ready()` vs. upstream's new
+      `RayQueries` tier-gating block, adjacent pure additions. Kept both.
+    - `crates/larp-gpu/src/host.rs`, spot 2 (`copy_send_refs`) — our one-off
+      `copy_runs_emit`-based batching (`3df281f`, "Phase 1-2 Legion Go 2") vs. upstream's
+      dedicated `copy_stream::prepare` lineage (`#1073`/`#1066`/`#1070`/`#1161`/`#1442`/
+      `#1615`, several focused perf commits). Took upstream's version wholesale (superior,
+      better tested); our `copy_runs_emit` free function is not dead code, it is still used
+      by the separate `copy_send_inline_graphics` (our UMA inline-copy path), untouched.
+    - `crates/larp-gpu/src/indirect.rs` — two independent, differently-named `#[cfg(test)]`
+      modules (`mod tests`, ours; `mod clamp_shader_tests`, upstream's) collided only by
+      file position. Kept both, added the missing `#[cfg(test)]` attribute on the second.
+      **Caught by the build**, not by review: a mechanical slip during resolution dropped
+      3 closing braces at the `mod tests` boundary (`crates/larp-gpu/src/host.rs` compiled
+      fine but `indirect.rs` failed with "unclosed delimiter" on the first build attempt).
+      Fixed in a follow-up commit (`8cd260e`) once `cargo build` caught it; rebuilt clean.
+    - `crates/larp-gpu/src/pipeline/make.rs` — our `keep_warmed()`/`defer_compute`
+      resident check (`LARP_PIPELINE_WAIT_MS`, pr-1643) vs. upstream's new `LARP_KEEP_WORLD_LOAD`
+      `world` flag computation. Both already had their supporting infrastructure merged
+      cleanly elsewhere in the file; combined both conditions with `||` into one
+      `keep_resident` expression.
+    - `crates/larp-hle/src/modules/placement.rs` — our inline `LARP_CORES` match vs.
+      upstream's extracted, testable `parse_mode()` (same behaviour, cleaner). Took
+      upstream's (already merged into the file elsewhere, unconflicted).
+    - `docs/environment-variables.md` — adjacent unrelated row edits
+      (`LARP_SWAP_BUFFERS`/`LARP_DLSS_PATH`); kept both.
+  - First build attempt raced a concurrent cherry-pick edit on disk (false "unclosed
+    delimiter" in `fsr.rs`, a `fsr.rs` cherry-pick was mid-conflict when the background
+    build read the file) — rebuilt from a clean committed tree; that attempt then
+    surfaced the real `indirect.rs` brace slip above, fixed, rebuilt clean.
+
+- **v1.2.3-amd.1 review** (`652b248`, 141 commits over `v1.2.3`): inspected all 50
+  non-merge commits (`git log --no-merges v1.2.3..v1.2.3-amd.1`) for AMD-hardware-generic
+  improvements applicable to RADV on Linux, as opposed to Windows-AMD-driver-only
+  workarounds (`amdxc64`, AGS Anti-Lag 2, etc.). Full accounting:
+
+  - **Already present via the `upstream/main` merge above** (main had already absorbed
+    the generic fixes independently, usually in a more complete form) — confirmed by
+    attempting each cherry-pick and finding an empty/redundant diff or a superseded
+    version, then aborting:
+    - `88f6950` AMD: fix black textures/RTGI lighting by capping view heap to
+      `PORTABLE_VIEWS` + `LARP_HOST_MAX_WAVE` — superseded; `main`'s `host.rs` already
+      has `LARP_HOST_MAX_WAVE` with the same view-heap-size root-cause comment (only
+      difference: amd.1 adds a `LARP_HOST_WAVE` alias env var, not worth a separate pick).
+    - `fb0a3f0` Frame pacing: `LARP_EVEN_PACING=1` — identical logic already in
+      `frame.rs` and already documented; cherry-pick produced only a docs-wording
+      conflict with nothing left to apply.
+    - `1a4d2dc` fix(rt): RDNA 2 world-entry crash (heap slot traced only when it shows a
+      structure) — cherry-pick applied cleanly with an empty diff (`nothing to commit`).
+    - `f8141d2` perf(rt): `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` on translated RayQuery
+      emissions — same, empty diff.
+    - `0e75ac2` Shaders: `CS_ShadowRenderTiledMiscCB` as lane pairs on 32-lane hosts
+      (the explicit wave32 lane-pair rewrite) — same, empty diff.
+    - `e576f3f` AMD test: FSR 4 exposure switches (`LARP_FSR_AUTO_EXPOSURE`/
+      `LARP_FSR_PRE_EXPOSURE`) — `fsr.rs` already has both functions (gated to
+      `ffx::Library::Amd`) via `main`; only conflicted on a since-superseded code shape.
+
+  - **Cherry-picked** (genuinely new, small, clean, generic — not AMD-Windows-driver or
+    AMD-CPU-specific):
+    - `a703016` "FSR frame generation: `LARP_FSR_FG_VERSION` pins a version" → `cb0efe1`.
+      Conflict in `fsrfg.rs::Context::make`: amd.1's version did not have our HDR10
+      scRGB-bridge logic (`bridge`/`real_format`, the `FfxApi_Dx12_FG.cpp`-style
+      workaround). Manually combined: kept the HDR bridge, wrapped creation in amd.1's
+      `create(pin)` retry closure so `LARP_FSR_FG_VERSION` still pins/falls back
+      correctly with the bridge format. One line of our old verbose per-field
+      `tracing::info!` of the creation chain was dropped in the process (the pin/retry
+      closure structure doesn't carry it); not restored, low value vs. the complexity of
+      threading it through the closure.
+    - `652b248` "feat(fg): a line every 5s of how evenly frame generation's pictures are
+      shown" → `f470d13`. Conflict was two adjacent `let` additions (our `fence_event`/
+      `wake_event`, their `meter`) in `pacer()`; combined, no logic overlap.
+
+  - **Skipped, Windows-AMD-driver-only** (per task rule, excluded outright):
+    - `1759379` "optimiser keeps size query's non-uniform heap handle apart (amdxc64 crash)"
+    - `c17045a` "heap indices of one kind still merge after one of the other kind" (same
+      `bitcode/opt.rs` file/area as `1759379`, same amdxc64 crash lineage)
+    - `e63f5f1` "scalarize uniform pixel-shader heap indices **on Windows AMD**"
+    - `8c3c7ac`/`4832d07`/`5258cb8` AMD Radeon Anti-Lag 2 (AGS, Windows driver API only)
+    - `7fa542a` "`LARP_NO_LIVE_QUADS` by default on AMD under Windows only, not under
+      Wine" (differentiates Windows vs. Wine; base feature `a27760f` not taken, see below)
+
+  - **Skipped, out of scope / too large or entangled to review safely in this session**:
+    - `a27760f` `LARP_NO_LIVE_QUADS` (AMD: killed pixels leave at the kill, not with their
+      quad) — the real generic AMD wave feature behind `7fa542a`, but 258 lines across 7
+      shader files; needs its own dedicated cherry-pick + visual check (**shader output
+      changes**, flagged for follow-up).
+    - `df50774` `LARP_COHERENT_VIEWS` + `WaveSize(32)` on 4 compute replacements +
+      wave64→wave32 fallback — exactly the "wave32 lane-pair rewrite" category, but
+      bundles 3 unrelated fixes across shader-replace `.hlsl` files that likely collide
+      with our own `pr-1509`/`pr-1511`/`pr-1512` coalescing work; needs commit-by-commit
+      follow-up (**shader output changes**, visual check needed).
+    - `9680c0b` "descriptor joined after a per-lane skip takes the skip wave-wide, as on
+      the console" — 609 lines across `emit/mod.rs`/`emit/shader.rs`, high conflict risk
+      against our `pr-1634`–`pr-1636` shader clean-up work; follow-up.
+    - `ca64b8f` `LARP_LOOP_EXIT`/`LARP_JOIN_EDGES` (AMD register pressure) — 316 lines,
+      also differentiates Windows-default vs. Wine-off, needs its own default decision
+      for native Linux; follow-up.
+    - `235cae5`/`16cacd1`/`5c0e05e`/`ff47df1`/`912fec4`/`e803d71`/`1f9a1a6`/`69b17a9` — the
+      UINT/scalar-SRV shader-classifier fix chain (10 commits, >800 lines, mostly in
+      `emit/lower.rs` which we've heavily modified); reviewed as a unit given time
+      budget, deferred as a dedicated follow-up rather than cherry-picked piecemeal.
+    - `2a5bc74` "Pipelines: survive the driver's compiler crashing on a worker" — 574
+      lines in `pipeline/make.rs`, same file we just hand-merged a conflict in; deferred
+      to avoid compounding risk in one session.
+    - `63a8adf` foundational AMD base commit (BVH atomic UAV fences, `LARP_HOST_WAVE=32`,
+      `LARP_FSR_VERSION=3`) — many later amd.1 commits assume this as a base; large and
+      entangled with wave/FSR-version plumbing we've since diverged from; needs a
+      dedicated review session, not a quick pick.
+    - `6ed61a6`/`32c7a37`/`872412b` descriptor `host.rs` view-table fixes — plausible but
+      unreviewed in depth given time; `host.rs` already had one hand-resolved conflict
+      this session, deferred rather than risking a second.
+    - `3b2e99f` "amd/linux: do not pin DXIL validator 1.9" — build fix; not needed, our
+      build already succeeds without it (verified: both builds this session compiled
+      clean on the current toolchain).
+    - `d7200c7` `LARP_NO_LIVE_QUADS` env-var parsing — depends on `a27760f` (not taken).
+    - `59e8433`/`083cdeb`/`39f7a18`/`62ca7c6` (`xmem` buffer-view/4 GiB-boundary handling,
+      titled "on Windows") — Windows virtual-address-space specific, does not apply to
+      Linux's allocation model; excluded.
+    - `46f8f10`/`c4e9890` CPU CCD/L3-domain placement — out of the GPU/shader scope this
+      pass targeted, and risks interacting with our existing `pr-1657` (E-core worker
+      placement) CPU-placement work; needs its own review, not a drive-by pick.
+    - `8deb908` "unlock Ada MFG dynamically after lazy `nvngx_dlssg.dll` load" — NVIDIA/
+      DLSS-specific, not an AMD-generic improvement at all; out of scope for this review.
+    - `0c065dc` offline count of programs not translating for a 64-lane host — diagnostic
+      tool, low value, skipped.
+    - `573e50e` "mips: the removal is logged before the run stops at a branch not
+      transcribed" — logging-only change in `mips.rs`, which we've heavily rewritten
+      (no-default-cap fix); low value for the conflict risk, skipped.
+    - `946c483`/`903eec9`/`b0a6491` — artifacts of merging into the `amd-test` branch
+      itself (container-type/signature fixups for that branch's own history), not
+      applicable to us.
+
+- **Build**: release, clean (after the `indirect.rs` brace fix above), no new warnings
+  beyond 2 pre-existing ones. `cargo test -p larp-shader`: 36 passed, 0 failed, 4 ignored
+  (benchmarks). `cargo test -p larp-gpu` does not compile under the plain host `cargo
+  test` target in this environment (`windows-future`/`windows_threading` symbol
+  mismatch) — pre-existing, unrelated to this merge, not part of the task's test command.
+- Tagged `play-20261207-8cd260e`, staged `bosie:/mnt/games/larp/staging/play-next-8cd260e/`
+  (`larp.exe`, `larp.pdb`, `README.txt`). Bosie's running benchmarks were not touched.
+
 ## 2026-12-07 — 5ff32d4 (merge: upstream/linux-test, 35 commits)
 
 - **Base**: `play-next` `752c042` (our `d36073d`/`8040d9e`/`9d2396f` build) merged with
