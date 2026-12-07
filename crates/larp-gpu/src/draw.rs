@@ -6331,59 +6331,8 @@ impl State {
         if !hdr_output {
             return None;
         }
-        // LARP_TRACE_HDR_UI: this is the title's HDR output pass; its scene
-        // input (the one real 2D texture it reads through a table, other
-        // than `target` itself) is where the HUD/subtitles were composited
-        // in, if there is no separate interface layer below. Every draw
-        // traced into that texture this frame is dumped now, the frame
-        // boundary for `crate::hudless::trace_record`'s buffer.
-        if let Some(scene) = self.table_textures(p).into_iter().find_map(|(_, t)| {
-            let (r, tex) = t?;
-            if r as usize == target {
-                return None;
-            }
-            // SAFETY: a live resource.
-            (unsafe { tex.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D).then_some(r as usize)
-        }) {
-            crate::hudless::trace_dump(target, scene);
-        }
         let (layer, cleared) = self.hdr_output_layer(p, target as This)?;
         Some((target as This, layer, cleared))
-    }
-
-    /// Records this draw for [`crate::hudless::trace_dump`]
-    /// (`LARP_TRACE_HDR_UI`), if it has one colour target and no depth.
-    /// Cheap no-op unless [`crate::hudless::trace_wanted`].
-    fn trace_draw(&self, count: u32, instances: u32) {
-        if crate::hudless::trace_wanted().is_none() {
-            return;
-        }
-        if self.depth != 0 {
-            return;
-        }
-        let &[target] = self.targets.as_slice() else { return };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
-        let hashes: Vec<String> = p.stages.iter().map(|s| s.shader.hash.clone()).collect();
-        let viewport = self
-            .viewports
-            .first()
-            .map(|v| {
-                format!(
-                    "{}x{} at {},{} depth {}..{}",
-                    v.Width, v.Height, v.TopLeftX, v.TopLeftY, v.MinDepth, v.MaxDepth
-                )
-            })
-            .unwrap_or_default();
-        let inputs = self.shown_views(p, target as This);
-        crate::hudless::trace_record(
-            target,
-            &p.name,
-            hashes,
-            count == 3 && instances == 1,
-            p.state.clone(),
-            viewport,
-            inputs,
-        );
     }
 
     /// The textures a draw of `p` reads through its tables, each as
@@ -6556,7 +6505,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let hdr_output = if crate::hudless::wanted() || crate::hudless::trace_wanted().is_some() {
+        let hdr_output = if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1)
         } else {
             None
@@ -6605,12 +6554,9 @@ impl State {
             }
             // Under HDR output with frame generation: the colour without the
             // interface, drawn by the same pass (`crate::hudless`).
-            if let Some(plan) =
-                hdr_output.filter(|_| crate::hudless::wanted() && hud.is_none() && frontend.is_none() && !rects)
-            {
+            if let Some(plan) = hdr_output.filter(|_| hud.is_none() && frontend.is_none() && !rects) {
                 self.hudless_redraw(list, plan, count, instances, from, first_instance);
             }
-            self.trace_draw(count, instances);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
