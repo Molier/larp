@@ -1662,6 +1662,10 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
 struct Evaluation<'a> {
     feature: &'a NgxFeature,
     backbuffer: &'a ID3D12Resource,
+    /// Generating from the HUD-free picture with `mvfg::interface`
+    /// recompositing on top (`LARP_FG_HUD_RECOMPOSITE=1`); the subrect and
+    /// `UserInterfaceRecompositionEnabled` parameters are only set then.
+    recomposite: bool,
     pictures: &'a Pictures,
     inputs: &'a Inputs,
     view: &'a View,
@@ -1680,10 +1684,33 @@ struct Evaluation<'a> {
 /// cleanly without overwriting semi-transparent HUD regions).
 fn hud_recomposite() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_FG_HUD_RECOMPOSITE")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    })
+    *ON.get_or_init(|| fg_flag("LARP_FG_HUD_RECOMPOSITE"))
+}
+
+/// Whether generated frames get the cinematic bars repainted on them where
+/// no interface recomposite runs (`LARP_FG_BARS_REPAINT=1`, off by
+/// default): the repaint clears the bar rectangles to black after
+/// generation, which also wipes anything the title drew into them after
+/// the hero composite (subtitles, prompts) — opt-in until verified.
+fn fg_bars_repaint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fg_flag("LARP_FG_BARS_REPAINT"))
+}
+
+/// An `LARP_FG_*` on/off switch: `1`/`on`/`true` (any case, `yes` too) is
+/// on; unset, empty or `0`/`off`/`false`/`no` is off; anything else is off
+/// and said once.
+fn fg_flag(name: &str) -> bool {
+    let Some(value) = std::env::var_os(name) else { return false };
+    let value = value.to_string_lossy().trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "0" | "off" | "false" | "no" => false,
+        "1" | "on" | "true" | "yes" => true,
+        _ => {
+            tracing::warn!("{name}={value}: not one of 1/on/true or 0/off/false; treated as off");
+            false
+        }
+    }
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -1698,7 +1725,6 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let [right, up, forward, at] = view.axes();
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-    let pic_size = [e.pictures.made_for.0, e.pictures.made_for.1];
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.backbuffer.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
@@ -1751,18 +1777,30 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.MvecDilated", 0);
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
-    map.set_u32(c"DLSSG.UserInterfaceRecompositionEnabled", u32::from(e.hudless.is_some()));
     // The title's textures may be larger than the part a frame uses.
     for (base, size, used) in [
         ([c"DLSSG.MVecsSubrectBaseX", c"DLSSG.MVecsSubrectBaseY"], [c"DLSSG.MVecsSubrectWidth", c"DLSSG.MVecsSubrectHeight"], inputs.vectors_size),
         ([c"DLSSG.DepthSubrectBaseX", c"DLSSG.DepthSubrectBaseY"], [c"DLSSG.DepthSubrectWidth", c"DLSSG.DepthSubrectHeight"], inputs.render),
-        ([c"DLSSG.BackbufferSubrectBaseX", c"DLSSG.BackbufferSubrectBaseY"], [c"DLSSG.BackbufferSubrectWidth", c"DLSSG.BackbufferSubrectHeight"], pic_size),
-        ([c"DLSSG.OutputInterpolatedSubrectBaseX", c"DLSSG.OutputInterpolatedSubrectBaseY"], [c"DLSSG.OutputInterpolatedSubrectWidth", c"DLSSG.OutputInterpolatedSubrectHeight"], pic_size),
     ] {
         map.set_u32(base[0], 0);
         map.set_u32(base[1], 0);
         map.set_u32(size[0], used[0]);
         map.set_u32(size[1], used[1]);
+    }
+    if e.recomposite {
+        // Only where `mvfg::interface` puts the interface back: NGX's
+        // native `DLSSG.HUDLess` path keeps the parameters it always had.
+        map.set_u32(c"DLSSG.UserInterfaceRecompositionEnabled", u32::from(e.hudless.is_some()));
+        let pic_size = [e.pictures.made_for.0, e.pictures.made_for.1];
+        for (base, size, used) in [
+            ([c"DLSSG.BackbufferSubrectBaseX", c"DLSSG.BackbufferSubrectBaseY"], [c"DLSSG.BackbufferSubrectWidth", c"DLSSG.BackbufferSubrectHeight"], pic_size),
+            ([c"DLSSG.OutputInterpolatedSubrectBaseX", c"DLSSG.OutputInterpolatedSubrectBaseY"], [c"DLSSG.OutputInterpolatedSubrectWidth", c"DLSSG.OutputInterpolatedSubrectHeight"], pic_size),
+        ] {
+            map.set_u32(base[0], 0);
+            map.set_u32(base[1], 0);
+            map.set_u32(size[0], used[0]);
+            map.set_u32(size[1], used[1]);
+        }
     }
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
@@ -2218,6 +2256,7 @@ pub(crate) fn present(
                         let evaluation = Evaluation {
                             feature: ngx,
                             backbuffer: bare.unwrap_or(&pictures.kept),
+                            recomposite: bare.is_some(),
                             pictures: &pictures,
                             inputs: &inputs,
                             view: &view,
@@ -2320,7 +2359,10 @@ pub(crate) fn present(
                                 tracing::warn!("{} frame generation: the interface not put back ({why})", generator.name());
                             }
                         }
-                    } else if paint_bars {
+                    } else if paint_bars && fg_bars_repaint() {
+                        // No recomposite ran, so nothing puts back what the
+                        // title drew into the bars after the hero composite:
+                        // the black repaint is opt-in ([`fg_bars_repaint`]).
                         repaint_bars(
                             host,
                             list,

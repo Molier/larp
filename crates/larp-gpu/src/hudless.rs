@@ -248,7 +248,10 @@ pub(crate) fn before_target_draw(
 /// Before a draw of the hero composite ([`HERO_COMPOSITE`]) into presented
 /// texture `shown` (its address): its scissor, under which a cinematic's
 /// aspect leaves the bars unwritten, is kept for the present
-/// ([`take_bars`]).
+/// ([`take_bars`]). Recorded at record time, while the hudless copy is
+/// tagged at submit time ([`submitted`]): a list recorded for the next
+/// use of the same backbuffer before this present drains the scissor one
+/// present early — at worst one frame of missing or extra bars.
 fn hero_scissor(shown: usize, scissors: &[RECT]) {
     if scissors.is_empty() {
         return;
