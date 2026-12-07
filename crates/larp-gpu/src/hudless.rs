@@ -28,11 +28,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -173,27 +173,35 @@ pub(crate) struct UiLayer {
 /// Source texture resolved from `HDR_INTERFACE_COMPOSITE`'s `Table s0+8`.
 pub(crate) type UiSource = (Arc<crate::resource::HostTexture>, Option<DXGI_FORMAT>, Option<u32>);
 
-/// Maximum snapshots kept in `UI_POOL` (3–4 in normal pipelining; capped at 6).
-const UI_POOL_MAX: usize = 6;
+/// Maximum snapshots kept per lazy `ArcPool` (3–4 in normal pipelining; capped at 6).
+const POOL_MAX: usize = 6;
 
-/// Lazy refcount-checked ring pool of UI-layer snapshots (`strong_count == 1` => GPU-idle).
-struct UiPool<T> {
+/// Lazy refcount-checked ring pool of GPU snapshots (`Arc::strong_count == 1` => GPU-idle).
+struct ArcPool<T> {
     size: [u32; 2],
     format: i32,
+    render_target: bool,
     slots: Vec<Arc<T>>,
     next: usize,
 }
 
-impl<T> UiPool<T> {
+impl<T> ArcPool<T> {
     const fn new() -> Self {
-        Self { size: [0, 0], format: 0, slots: Vec::new(), next: 0 }
+        Self { size: [0, 0], format: 0, render_target: false, slots: Vec::new(), next: 0 }
     }
 
-    fn acquire(&mut self, size: [u32; 2], format: i32, make: impl FnOnce() -> Option<T>) -> Option<Arc<T>> {
-        if self.size != size || self.format != format {
+    fn acquire(
+        &mut self,
+        size: [u32; 2],
+        format: i32,
+        render_target: bool,
+        make: impl FnOnce() -> Option<T>,
+    ) -> Result<Arc<T>, ReserveErr> {
+        if self.size != size || self.format != format || (render_target && !self.render_target) {
             self.slots.clear();
             self.size = size;
             self.format = format;
+            self.render_target = render_target;
             self.next = 0;
         }
         let n = self.slots.len();
@@ -201,34 +209,117 @@ impl<T> UiPool<T> {
             let idx = (self.next + offset) % n;
             if Arc::strong_count(&self.slots[idx]) == 1 {
                 self.next = (idx + 1) % n;
-                return Some(self.slots[idx].clone());
+                return Ok(self.slots[idx].clone());
             }
         }
-        if n >= UI_POOL_MAX {
-            return None;
+        if n >= POOL_MAX {
+            return Err(ReserveErr::Busy);
         }
-        let tex = Arc::new(make()?);
+        let tex = Arc::new(make().ok_or(ReserveErr::AllocFailed)?);
         self.slots.push(tex.clone());
         self.next = 0;
+        Ok(tex)
+    }
+}
+
+static UI_POOL: Mutex<ArcPool<ID3D12Resource>> = Mutex::new(ArcPool::new());
+
+/// Persistent single-slot clean HDR scene snapshot per `(src_addr, size, format)`.
+/// Resting in `PIXEL_SHADER_RESOURCE`: Pass 1 copies the clean scene into it before the
+/// UI composite (`PSR -> COPY_DEST -> PSR`), and Pass 2 replays `HDR_DISPLAY_OUTPUT`
+/// reading it (`PSR`), regardless of which worker thread records first on the CPU.
+/// GPU ordering is enforced on `queues[GRAPHICS]` (`List_Pass1` executes before `List_Pass2`),
+/// and submission-time freshness (`HudState::fresh_snaps`) prevents a Pass 2 without Pass 1
+/// from ever producing a stale HUD-less frame.
+struct SceneSnap<T> {
+    src_addr: usize,
+    size: [u32; 2],
+    format: i32,
+    texture: T,
+}
+
+struct SceneSnaps<T> {
+    entries: Vec<SceneSnap<T>>,
+}
+
+impl<T> SceneSnaps<T> {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+}
+
+impl<T: Clone> SceneSnaps<T> {
+    fn get_or_make(
+        &mut self,
+        src_addr: usize,
+        size: [u32; 2],
+        format: i32,
+        make: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        if let Some(e) = self.entries.iter().find(|e| e.src_addr == src_addr && e.size == size && e.format == format) {
+            return Some(e.texture.clone());
+        }
+        self.entries.retain(|e| e.src_addr != src_addr);
+        let tex = make()?;
+        while self.entries.len() >= 4 {
+            self.entries.remove(0);
+        }
+        self.entries.push(SceneSnap { src_addr, size, format, texture: tex.clone() });
         Some(tex)
     }
 }
 
-static UI_POOL: Mutex<UiPool<ID3D12Resource>> = Mutex::new(UiPool::new());
+static SCENE_SNAPS: Mutex<SceneSnaps<ID3D12Resource>> = Mutex::new(SceneSnaps::new());
 
-// Once-a-minute INFO counters for exact UI-layer compositing.
-static UI_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-const UI_CAPTURED: usize = 0;
-const UI_DRAWN: usize = 1;
-const UI_MISSING: usize = 2;
-const UI_BUSY: usize = 3;
-
-pub(crate) fn note_ui_layer_drawn() {
-    UI_COUNTS[UI_DRAWN].fetch_add(1, Ordering::Relaxed);
+/// Mutually exclusive per-generation accounting buckets for the 60 s `INFO` report:
+/// every frame entering FG increments exactly one bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GenBucket {
+    Drawn,
+    NoLayer,
+    NoHudless,
+    HudlessMismatch,
+    PlanesOver,
+    Failure,
+    Disabled,
 }
 
-pub(crate) fn note_ui_layer_missing() {
-    UI_COUNTS[UI_MISSING].fetch_add(1, Ordering::Relaxed);
+// Once-a-minute INFO counters for Pass 1/Pass 2 capture, pairing, and disjoint FG buckets.
+static UI_COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+const UI_CAPTURED: usize = 0;
+const UI_REPLAYED: usize = 1;
+const UI_STALE_REPLAY: usize = 2;
+const UI_SKIP_CAP: usize = 3;
+const UI_SKIP_REP: usize = 4;
+const UI_BUSY: usize = 5;
+const UI_SKIPPED_GEN: usize = 6;
+const UI_GEN_DRAWN: usize = 7;
+const UI_GEN_NO_LAYER: usize = 8;
+const UI_GEN_NO_HUDLESS: usize = 9;
+const UI_GEN_HUDLESS_MISMATCH: usize = 10;
+const UI_GEN_PLANES_OVER: usize = 11;
+const UI_GEN_FAILURE: usize = 12;
+const UI_GEN_DISABLED: usize = 13;
+
+pub(crate) fn note_gen_bucket(bucket: GenBucket) {
+    let idx = match bucket {
+        GenBucket::Drawn => UI_GEN_DRAWN,
+        GenBucket::NoLayer => UI_GEN_NO_LAYER,
+        GenBucket::NoHudless => UI_GEN_NO_HUDLESS,
+        GenBucket::HudlessMismatch => UI_GEN_HUDLESS_MISMATCH,
+        GenBucket::PlanesOver => UI_GEN_PLANES_OVER,
+        GenBucket::Failure => UI_GEN_FAILURE,
+        GenBucket::Disabled => UI_GEN_DISABLED,
+    };
+    UI_COUNTS[idx].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_gen_skipped() {
+    UI_COUNTS[UI_SKIPPED_GEN].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_hdr_replay_skip() {
+    UI_COUNTS[UI_SKIP_REP].fetch_add(1, Ordering::Relaxed);
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -237,41 +328,46 @@ static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReserveErr { Deduplicated, NoScene, AllocFailed, Busy }
+enum ReserveErr { AllocFailed, Busy }
 
-/// A copy of a presented texture taken in front of the interface composite.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry<T, U = ()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmitOutcome { Missing, SdrPromoted, HdrPaired, HdrStaleDiscarded }
+
+struct PendingSnap<U> {
     id: u64,
-    /// The host texture copied (its address).
-    target: usize,
-    epoch: u64,
-    slot: usize,
-    lease: Option<u64>,
-    texture: T,
+    src_addr: usize,
     ui: Option<U>,
 }
 
-struct Leased<T, U = ()> { lease_id: u64, submitted: bool, cancelled: bool, entry: Entry<T, U> }
-
-/// The textures the copies go to in turn (a present reads one while later
-/// lists may already be recorded), with their size and format.
-struct HudlessTextures<T> {
-    epoch: u64,
-    size: [u32; 2],
-    format: i32,
-    render_target: bool,
-    textures: [T; 4],
+struct FreshSnap<U> {
+    src_addr: usize,
+    ui: Option<U>,
 }
 
-/// Single-mutex ring state machine (`SCENE_RING` and `HUD_RING` are never held together).
-struct Ring<T, U = ()> {
-    next_id: u64, next_epoch: u64, next_lease: u64,
-    pool: Option<HudlessTextures<T>>, pending: Vec<Entry<T, U>>, submitted: Vec<Entry<T, U>>, leased: Vec<Leased<T, U>>,
+/// A HUD-less snapshot (SDR copy or HDR Pass 2 replay) tracked from record -> submit -> present.
+struct HudEntry<T, U> {
+    id: u64,
+    /// Presented backbuffer host address.
+    target: usize,
+    /// For HDR Pass 2 replays: the linear scene address (`Table s0+16`) whose Pass 1 snapshot
+    /// must be fresh at submission time; `None` for SDR copies.
+    hdr_src: Option<usize>,
+    texture: Arc<T>,
+    ui: Option<U>,
 }
 
-static HUD_RING: Mutex<Ring<ID3D12Resource, UiLayer>> = Mutex::new(Ring::new());
-static SCENE_RING: Mutex<Ring<ID3D12Resource, UiLayer>> = Mutex::new(Ring::new());
+/// Single-mutex capture/replay/present state machine (submission-order pairing).
+struct HudState<T, U = ()> {
+    next_snap_id: u64,
+    next_hud_id: u64,
+    pending_snaps: Vec<PendingSnap<U>>,
+    fresh_snaps: Vec<FreshSnap<U>>,
+    pool: ArcPool<T>,
+    hud_pending: Vec<HudEntry<T, U>>,
+    hud_submitted: Vec<HudEntry<T, U>>,
+}
+
+static HUD_STATE: Mutex<HudState<ID3D12Resource, UiLayer>> = Mutex::new(HudState::new());
 
 /// The scissor rects of the hero composite's draws into each presented
 /// texture ([`hero_scissor`]), drained by [`take_bars`] at its present.
@@ -312,127 +408,143 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) const CARD_COPY: &str =
     "layer: frame generation's copy of the colour without the interface";
 
-impl<T, U> Ring<T, U> {
+impl<T, U> HudState<T, U> {
     const fn new() -> Self {
-        Self { next_id: 0, next_epoch: 0, next_lease: 0, pool: None, pending: Vec::new(), submitted: Vec::new(), leased: Vec::new() }
-    }
-}
-
-impl<T: Clone, U: Clone> Ring<T, U> {
-    #[allow(clippy::too_many_arguments)]
-    fn alloc(&mut self, target: usize, size: [u32; 2], format: i32, rt: bool, lease: Option<u64>, ui: Option<U>, evicted: &mut Vec<u64>, make: impl FnOnce() -> Option<[T; 4]>) -> Result<(u64, T), ReserveErr> {
-        if self.pool.as_ref().is_none_or(|p| p.size != size || p.format != format || (rt && !p.render_target)) {
-            self.next_epoch += 1;
-            self.pool = Some(HudlessTextures { epoch: self.next_epoch, size, format, render_target: rt, textures: make().ok_or(ReserveErr::AllocFailed)? });
+        Self {
+            next_snap_id: 0,
+            next_hud_id: 0,
+            pending_snaps: Vec::new(),
+            fresh_snaps: Vec::new(),
+            pool: ArcPool::new(),
+            hud_pending: Vec::new(),
+            hud_submitted: Vec::new(),
         }
-        let id = self.next_id + 1;
-        self.pending.retain(|c| (id.saturating_sub(c.id) < 16) || { if let Some(lid) = c.lease { evicted.push(lid); } false });
-        let pool = self.pool.as_ref().unwrap();
-        let busy = self.pending.iter().chain(&self.submitted).chain(self.leased.iter().map(|l| &l.entry))
-            .fold(0u8, |m, c| if c.epoch == pool.epoch { m | (1 << c.slot) } else { m });
-        let slot = (0..4).map(|i| (id as usize + i) % 4).find(|&s| busy & (1 << s) == 0).ok_or(ReserveErr::Busy)?;
-        self.next_id = id;
-        let texture = pool.textures[slot].clone();
-        self.pending.push(Entry { id, target, epoch: pool.epoch, slot, lease, texture: texture.clone(), ui });
+    }
+
+    fn record_snap(&mut self, src_addr: usize, ui: Option<U>) -> u64 {
+        self.next_snap_id += 1;
+        let id = self.next_snap_id;
+        self.pending_snaps.retain(|s| id.saturating_sub(s.id) < 16);
+        self.pending_snaps.push(PendingSnap { id, src_addr, ui });
+        id
+    }
+
+    fn submit_snap(&mut self, id: u64) {
+        let Some(pos) = self.pending_snaps.iter().position(|s| s.id == id) else { return };
+        let snap = self.pending_snaps.remove(pos);
+        if let Some(existing) = self.fresh_snaps.iter_mut().find(|f| f.src_addr == snap.src_addr) {
+            existing.ui = snap.ui;
+        } else {
+            while self.fresh_snaps.len() >= 8 {
+                self.fresh_snaps.remove(0);
+            }
+            self.fresh_snaps.push(FreshSnap { src_addr: snap.src_addr, ui: snap.ui });
+        }
+    }
+
+    fn cancel_snap(&mut self, id: u64) {
+        self.pending_snaps.retain(|s| s.id != id);
+    }
+
+    fn reserve_hud(
+        &mut self,
+        target: usize,
+        size: [u32; 2],
+        format: i32,
+        render_target: bool,
+        hdr_src: Option<usize>,
+        make: impl FnOnce() -> Option<T>,
+    ) -> Result<(u64, Arc<T>), ReserveErr> {
+        let id = self.next_hud_id + 1;
+        self.hud_pending.retain(|c| id.saturating_sub(c.id) < 16);
+        let texture = self.pool.acquire(size, format, render_target, make)?;
+        self.next_hud_id = id;
+        self.hud_pending.push(HudEntry {
+            id,
+            target,
+            hdr_src,
+            texture: texture.clone(),
+            ui: None,
+        });
         Ok((id, texture))
     }
 
-    fn reserve_scene(ring: &Mutex<Self>, list_id: u64, target: usize, size: [u32; 2], format: i32, make: impl FnOnce() -> Option<[T; 4]>) -> Result<Guard<'_, T, U>, ReserveErr> {
-        let mut r = lock(ring);
-        if list_id != 0 || r.pending.iter().any(|c| c.target == target) || r.submitted.iter().any(|c| c.target == target) {
-            return Err(ReserveErr::Deduplicated);
+    fn submit_hud(&mut self, id: u64) -> SubmitOutcome {
+        let Some(pos) = self.hud_pending.iter().position(|c| c.id == id) else {
+            return SubmitOutcome::Missing;
+        };
+        let mut entry = self.hud_pending.remove(pos);
+        let outcome = if let Some(src_addr) = entry.hdr_src {
+            let Some(fpos) = self.fresh_snaps.iter().position(|f| f.src_addr == src_addr) else {
+                // No Pass 1 executed for `src_addr` ahead of this Pass 2: discard so a
+                // stale scene snapshot is never presented to frame generation.
+                return SubmitOutcome::HdrStaleDiscarded;
+            };
+            entry.ui = self.fresh_snaps.remove(fpos).ui;
+            SubmitOutcome::HdrPaired
+        } else {
+            SubmitOutcome::SdrPromoted
+        };
+        while self.hud_submitted.len() >= 8 {
+            self.hud_submitted.remove(0);
         }
-        let (id, texture) = r.alloc(target, size, format, false, None, None, &mut Vec::new(), make)?;
-        Ok(Guard { ring, id, texture, committed: false })
+        self.hud_submitted.push(entry);
+        outcome
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn reserve_output<'a>(hud: &'a Mutex<Self>, scene: &Mutex<Self>, shown: usize, size: [u32; 2], format: i32, rt: bool, lease: Option<u64>, ui: Option<U>, make: impl FnOnce() -> Option<[T; 4]>) -> Result<Guard<'a, T, U>, ReserveErr> {
-        let mut evicted = Vec::new();
-        let res = lock(hud).alloc(shown, size, format, rt, lease, ui, &mut evicted, make);
-        if !evicted.is_empty() { lock(scene).leased.retain(|l| !evicted.contains(&l.lease_id)); }
-        let (id, texture) = res?;
-        Ok(Guard { ring: hud, id, texture, committed: false })
+    fn cancel_hud(&mut self, id: u64) {
+        self.hud_pending.retain(|c| c.id != id);
     }
 
-    fn begin_replay<'a>(scene_ring: &'a Mutex<Self>, list_id: u64, src_addr: usize, reserve_out: impl FnOnce(u64, Option<U>) -> Result<Guard<'a, T, U>, ReserveErr>) -> Result<ReplayGuard<'a, T, U>, ReserveErr> {
-        let (lease_id, scene, ui, consumed_list) = lock(scene_ring).lease_scene(list_id, src_addr).ok_or(ReserveErr::NoScene)?;
-        match reserve_out(lease_id, ui) {
-            Ok(out) => { let output = out.texture.clone(); Ok(ReplayGuard { scene_ring, out: Some(out), lease_id, consumed_list, scene, output }) }
-            Err(e) => { lock(scene_ring).restore_scene(lease_id); Err(e) }
-        }
-    }
-
-    fn lease_scene(&mut self, list_id: u64, target: usize) -> Option<(u64, T, Option<U>, bool)> {
-        let (entry, sub, same) = (list_id != 0)
-            .then(|| self.pending.iter().position(|c| c.id == list_id && c.target == target).map(|i| (self.pending.remove(i), false, true)))
-            .flatten()
-            .or_else(|| self.submitted.iter().position(|c| c.target == target).map(|i| (self.submitted.remove(i), true, false)))
-            .or_else(|| self.pending.iter().position(|c| c.target == target).map(|i| (self.pending.remove(i), false, false)))?;
-        self.next_lease += 1;
-        let lid = self.next_lease;
-        self.leased.retain(|l| lid.saturating_sub(l.lease_id) < 16);
-        let tex = entry.texture.clone();
-        let ui = entry.ui.clone();
-        self.leased.push(Leased { lease_id: lid, submitted: sub, cancelled: false, entry });
-        Some((lid, tex, ui, same))
-    }
-
-    fn restore_scene(&mut self, lease_id: u64) {
-        if let Some(l) = self.leased.iter().position(|l| l.lease_id == lease_id).map(|i| self.leased.remove(i)) && !l.cancelled {
-            let dst = if l.submitted { &mut self.submitted } else { &mut self.pending };
-            let pos = dst.partition_point(|c| c.id < l.entry.id);
-            dst.insert(pos, l.entry);
-            while self.submitted.len() > 8 { self.submitted.remove(0); }
-        }
-    }
-
-    fn promote(&mut self, id: u64, evicted: &mut Vec<u64>) {
-        if let Some(item) = self.pending.iter().position(|c| c.id == id).map(|i| self.pending.remove(i)) {
-            while self.submitted.len() >= 8 { if let Some(lid) = self.submitted.remove(0).lease { evicted.push(lid); } }
-            self.submitted.push(item);
-        } else if let Some(l) = self.leased.iter_mut().find(|l| l.entry.id == id) { l.submitted = true; }
-    }
-
-    fn cancel(&mut self, id: u64) -> Option<u64> {
-        if let Some(i) = self.pending.iter().position(|c| c.id == id) { return self.pending.remove(i).lease; }
-        if let Some(l) = self.leased.iter_mut().find(|l| l.entry.id == id) { l.cancelled = true; }
-        None
-    }
-
-    fn present(hud: &Mutex<Self>, scene: &Mutex<Self>, shown_addr: usize) -> Option<(T, Option<U>)> {
-        let (mut first, mut retired) = (None, Vec::new());
-        lock(hud).submitted.retain(|c| (c.target != shown_addr) || {
-            if let Some(lid) = c.lease { retired.push(lid); }
-            if first.is_none() { first = Some((c.texture.clone(), c.ui.clone())); }
-            false
+    fn present(&mut self, shown_addr: usize) -> Option<(Arc<T>, Option<U>)>
+    where
+        U: Clone,
+    {
+        // Drain any matching entries for `shown_addr`, keeping the newest one (the
+        // pixels actually in `shown_addr` right now). Entries for other backbuffers
+        // and `fresh_snaps` (pipelined Frame N+1 Pass 1) remain untouched.
+        let mut matched = None;
+        self.hud_submitted.retain(|c| {
+            if c.target == shown_addr {
+                matched = Some((c.texture.clone(), c.ui.clone()));
+                false
+            } else {
+                true
+            }
         });
-        let mut sr = lock(scene);
-        sr.submitted.clear();
-        sr.leased.retain(|l| !retired.contains(&l.lease_id));
-        first
+        matched
     }
 }
 
-struct Guard<'a, T: Clone, U: Clone = ()> { ring: &'a Mutex<Ring<T, U>>, id: u64, texture: T, committed: bool }
-impl<T: Clone, U: Clone> Guard<'_, T, U> {
-    fn attach_ui(&mut self, ui: U) {
-        if let Some(entry) = lock(self.ring).pending.iter_mut().find(|c| c.id == self.id) {
-            entry.ui = Some(ui);
+struct HudGuard<'a, T, U = ()> {
+    state: &'a Mutex<HudState<T, U>>,
+    id: u64,
+    texture: Arc<T>,
+    committed: bool,
+}
+impl<T, U> HudGuard<'_, T, U> {
+    fn commit(mut self) -> u64 {
+        self.committed = true;
+        self.id
+    }
+}
+impl<T, U> Drop for HudGuard<'_, T, U> {
+    fn drop(&mut self) {
+        if !self.committed {
+            lock(self.state).cancel_hud(self.id);
         }
     }
-    fn commit(mut self) -> u64 { self.committed = true; self.id }
 }
-impl<T: Clone, U: Clone> Drop for Guard<'_, T, U> { fn drop(&mut self) { if !self.committed { let _ = lock(self.ring).cancel(self.id); } } }
 
-pub(crate) struct ReplayGuard<'a, T: Clone, U: Clone = ()> {
-    scene_ring: &'a Mutex<Ring<T, U>>, out: Option<Guard<'a, T, U>>, lease_id: u64, consumed_list: bool,
-    pub(crate) scene: T, pub(crate) output: T,
+pub(crate) struct HdrReplay {
+    guard: Option<HudGuard<'static, ID3D12Resource, UiLayer>>,
+    pub(crate) scene: ID3D12Resource,
+    pub(crate) output: Arc<ID3D12Resource>,
 }
-pub(crate) type HdrReplay = ReplayGuard<'static, ID3D12Resource, UiLayer>;
-impl<T: Clone, U: Clone> ReplayGuard<'_, T, U> { fn commit(mut self) -> (u64, bool) { (self.out.take().unwrap().commit(), self.consumed_list) } }
-impl<T: Clone, U: Clone> Drop for ReplayGuard<'_, T, U> {
-    fn drop(&mut self) { if let Some(out) = self.out.take() { drop(out); lock(self.scene_ring).restore_scene(self.lease_id); } }
+impl HdrReplay {
+    fn commit(mut self) -> u64 {
+        self.guard.take().unwrap().commit()
+    }
 }
 
 pub(crate) fn patch_hdr_table_words(table_words: &[u32], reach: usize, null_slot: u32, scene_srv_slot: u32) -> Vec<u32> {
@@ -519,7 +631,7 @@ pub(crate) fn before_target_draw(
         }
         return;
     };
-    let guard = match hudless_reserve(texture, shown, false, None, None) {
+    let guard = match hudless_reserve(texture, shown, false, None) {
         Ok(g) => g,
         Err(ReserveErr::Busy) => { HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed); return; }
         Err(_) => return,
@@ -533,9 +645,10 @@ pub(crate) fn before_target_draw(
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
     // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    unsafe { list.list.CopyResource(&*copy, texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    list.keep(&copy);
+    list.keep(&*copy);
+    list.hold(Box::new(copy));
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
@@ -557,20 +670,40 @@ pub(crate) fn before_target_draw(
     }
 }
 
+fn scene_snapshot(src_addr: usize, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+    {
+        return None;
+    }
+    let size = [desc.Width as u32, desc.Height];
+    lock(&SCENE_SNAPS).get_or_make(src_addr, size, desc.Format.0, || {
+        let mut ours = *desc;
+        (ours.MipLevels, ours.Flags, ours.Alignment) = (1, D3D12_RESOURCE_FLAG_NONE, 0);
+        crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+    })
+}
+
 fn capture_hdr_scene(list: &HostList, target: This, pipeline: &HostPipeline, ui_source: Option<UiSource>) {
-    let (Some(texture), Some(host_texture)) = (crate::resource::host_resource(target), crate::resource::host_copy(target)) else { return };
-    if host_texture.rest().is_some() { return; }
+    if list.hdr_scene() != 0 {
+        UI_COUNTS[UI_SKIP_CAP].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let (Some(texture), Some(host_texture)) = (crate::resource::host_resource(target), crate::resource::host_copy(target)) else {
+        UI_COUNTS[UI_SKIP_CAP].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if host_texture.rest().is_some() {
+        UI_COUNTS[UI_SKIP_CAP].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     // SAFETY: a live texture.
     let desc = unsafe { texture.GetDesc() };
-    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 { return; }
-    let mut guard = match Ring::reserve_scene(&SCENE_RING, list.hdr_scene(), texture.as_raw() as usize, [desc.Width as u32, desc.Height], desc.Format.0, || {
-        let mut ours = desc;
-        (ours.MipLevels, ours.Flags, ours.Alignment) = (1, D3D12_RESOURCE_FLAG_NONE, 0);
-        (0..4).map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)).collect::<Option<Vec<_>>>()?.try_into().ok()
-    }) {
-        Ok(g) => g,
-        Err(ReserveErr::Busy) => { HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed); return; }
-        Err(_) => return,
+    let src_addr = texture.as_raw() as usize;
+    let Some(snap) = scene_snapshot(src_addr, &desc) else {
+        UI_COUNTS[UI_SKIP_CAP].fetch_add(1, Ordering::Relaxed);
+        return;
     };
     let whole = desc.MipLevels == 1;
     let sub = if whole { crate::barriers::WHOLE } else { [0, 0, 0, 0, 0, 0] };
@@ -581,23 +714,24 @@ fn capture_hdr_scene(list: &HostList, target: This, pipeline: &HostPipeline, ui_
         pResource: std::mem::ManuallyDrop::new(Some(r.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
     };
-    // SAFETY: an open list; `guard.texture` rests in `PIXEL_SHADER_RESOURCE` and returns there after the copy.
+    // SAFETY: an open list; `snap` rests in `PIXEL_SHADER_RESOURCE` and returns there after the copy.
+    // The `PIXEL_SHADER_RESOURCE -> COPY_DEST` barrier ensures any prior frame's Pass 2 read of
+    // `snap` on `queues[GRAPHICS]` completes before this frame's Pass 1 overwrites it.
     unsafe {
-        list.list.ResourceBarrier(&[crate::host::transition(&guard.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        if whole { list.list.CopyResource(&guard.texture, texture); } else {
-            let (dst_loc, src_loc) = (sub0(&guard.texture), sub0(texture));
+        list.list.ResourceBarrier(&[crate::host::transition(&snap, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        if whole { list.list.CopyResource(&snap, texture); } else {
+            let (dst_loc, src_loc) = (sub0(&snap), sub0(texture));
             list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
             let _ = (std::mem::ManuallyDrop::into_inner(dst_loc.pResource), std::mem::ManuallyDrop::into_inner(src_loc.pResource));
         }
-        list.list.ResourceBarrier(&[crate::host::transition(&guard.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+        list.list.ResourceBarrier(&[crate::host::transition(&snap, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
     }
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    list.keep(&guard.texture);
+    list.keep(&snap);
     list.hold(Box::new(host_texture));
-    if ui_layer_wanted() && let Some(ui) = capture_hdr_ui(list, ui_source, pipeline) {
-        guard.attach_ui(ui);
-    }
-    list.mark_hdr_scene(guard.commit());
+    let ui = if ui_layer_wanted() { capture_hdr_ui(list, ui_source, pipeline) } else { None };
+    let snap_id = lock(&HUD_STATE).record_snap(src_addr, ui);
+    list.mark_hdr_scene(snap_id);
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
         tracing::info!(
@@ -641,16 +775,17 @@ fn capture_hdr_ui(list: &HostList, ui_source: Option<UiSource>, pipeline: &HostP
         return None;
     }
     let size = [desc.Width as u32, desc.Height];
-    let copy = match lock(&UI_POOL).acquire(size, desc.Format.0, || {
+    let copy = match lock(&UI_POOL).acquire(size, desc.Format.0, false, || {
         let mut ours = desc;
         (ours.MipLevels, ours.Flags, ours.Alignment) = (1, D3D12_RESOURCE_FLAG_NONE, 0);
         crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
     }) {
-        Some(c) => c,
-        None => {
+        Ok(c) => c,
+        Err(ReserveErr::Busy) => {
             UI_COUNTS[UI_BUSY].fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        Err(ReserveErr::AllocFailed) => return None,
     };
     let sub0 = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
@@ -702,17 +837,33 @@ fn capture_hdr_ui(list: &HostList, ui_source: Option<UiSource>, pipeline: &HostP
     Some(UiLayer { texture: copy, size, format: view_format, mapping })
 }
 
-pub(crate) fn begin_hdr_replay(list: &HostList, target: This, src_addr: usize) -> Option<HdrReplay> {
+pub(crate) fn begin_hdr_replay(
+    list: &HostList,
+    target: This,
+    src_addr: usize,
+    src_desc: &D3D12_RESOURCE_DESC,
+) -> Option<HdrReplay> {
     let shown_tex = crate::resource::host_resource(target)?;
     let shown = shown_tex.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) { return None; }
-    if list.hudless() != 0 { HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed); return None; }
-    match Ring::begin_replay(&SCENE_RING, list.hdr_scene(), src_addr, |lid, ui| hudless_reserve(shown_tex, shown, true, Some(lid), ui)) {
-        Ok(replay) => { HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed); Some(replay) }
-        Err(ReserveErr::NoScene) => None,
-        Err(e) => {
+    if list.hudless() != 0 {
+        HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let scene = scene_snapshot(src_addr, src_desc)?;
+    match hudless_reserve(shown_tex, shown, true, Some(src_addr)) {
+        Ok(guard) => {
             HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed);
-            if e == ReserveErr::Busy { HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed); }
+            let output = guard.texture.clone();
+            Some(HdrReplay { guard: Some(guard), scene, output })
+        }
+        Err(ReserveErr::Busy) => {
+            HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed);
+            HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
+            UI_COUNTS[UI_BUSY].fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        Err(ReserveErr::AllocFailed) => {
+            HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed);
             None
         }
     }
@@ -728,8 +879,7 @@ pub(crate) fn finish_hdr_replay(list: &HostList, replay: HdrReplay, pipeline: &H
             "frame generation: HDR10 hudless frame rendered via display-output replay (first time)"
         );
     }
-    let (id, consumed_list) = replay.commit();
-    if consumed_list { let _ = list.take_hdr_scene(); }
+    let id = replay.commit();
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
 }
@@ -911,12 +1061,14 @@ fn complement(scissors: &[RECT], size: [u32; 2]) -> Vec<RECT> {
     out
 }
 
-/// One of the four textures the colour without the interface is copied to
-/// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
-fn hudless_reserve(target: &ID3D12Resource, shown: usize, render_target: bool, lease: Option<u64>, ui: Option<UiLayer>) -> Result<Guard<'static, ID3D12Resource, UiLayer>, ReserveErr> {
+/// Acquires a GPU-idle snapshot texture (`Arc::strong_count == 1`, lazily allocated up to
+/// [`POOL_MAX`]) matching `target` in the swap chain's format, resting in `COPY_DEST`.
+fn hudless_reserve(
+    target: &ID3D12Resource,
+    shown: usize,
+    render_target: bool,
+    hdr_src: Option<usize>,
+) -> Result<HudGuard<'static, ID3D12Resource, UiLayer>, ReserveErr> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -938,44 +1090,62 @@ fn hudless_reserve(target: &ID3D12Resource, shown: usize, render_target: bool, l
         return Err(ReserveErr::AllocFailed);
     };
     let size = [desc.Width as u32, desc.Height];
-    Ring::reserve_output(&HUD_RING, &SCENE_RING, shown, size, format.0, render_target, lease, ui, || {
+    let (id, texture) = lock(&HUD_STATE).reserve_hud(shown, size, format.0, render_target, hdr_src, || {
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = if render_target { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_NONE };
         ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
-            .collect::<Option<Vec<_>>>()?;
-        textures.try_into().ok()
-    })
+        crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)
+    })?;
+    Ok(HudGuard { state: &HUD_STATE, id, texture, committed: false })
 }
 
-/// A host list that recorded copy `id` of the colour without the interface
-/// is submitted (in submission order, before the present that follows it).
+/// A host list that recorded copy/replay `id` of the colour without the interface
+/// is submitted (in submission order, strictly after `submitted_hdr_scene` for the same list).
 pub(crate) fn submitted(id: u64) {
     if id == 0 {
         return;
     }
-    let mut evicted = Vec::new();
-    lock(&HUD_RING).promote(id, &mut evicted);
-    if !evicted.is_empty() { lock(&SCENE_RING).leased.retain(|l| !evicted.contains(&l.lease_id)); }
+    match lock(&HUD_STATE).submit_hud(id) {
+        SubmitOutcome::HdrPaired => {
+            UI_COUNTS[UI_REPLAYED].fetch_add(1, Ordering::Relaxed);
+        }
+        SubmitOutcome::HdrStaleDiscarded => {
+            UI_COUNTS[UI_STALE_REPLAY].fetch_add(1, Ordering::Relaxed);
+        }
+        SubmitOutcome::SdrPromoted | SubmitOutcome::Missing => {}
+    }
 }
 
-pub(crate) fn submitted_hdr_scene(id: u64) { if id != 0 { lock(&SCENE_RING).promote(id, &mut Vec::new()); } }
-pub(crate) fn cancel_hudless(id: u64) { if id != 0 && let Some(lid) = lock(&HUD_RING).cancel(id) { lock(&SCENE_RING).leased.retain(|l| l.lease_id != lid); } }
-pub(crate) fn cancel_hdr_scene(id: u64) { if id != 0 { let _ = lock(&SCENE_RING).cancel(id); } }
+pub(crate) fn submitted_hdr_scene(id: u64) {
+    if id != 0 {
+        lock(&HUD_STATE).submit_snap(id);
+    }
+}
+
+pub(crate) fn cancel_hudless(id: u64) {
+    if id != 0 {
+        lock(&HUD_STATE).cancel_hud(id);
+    }
+}
+
+pub(crate) fn cancel_hdr_scene(id: u64) {
+    if id != 0 {
+        lock(&HUD_STATE).cancel_snap(id);
+    }
+}
 
 /// At a present of host texture `shown`: it is one the title presents
-/// ([`SHOWN`]), and the first copy of it submitted since its last present,
-/// if any, is the frame's colour without the interface (together with the
-/// paired Pass 1 [`UiLayer`], if captured). Called for every present, frame
+/// ([`SHOWN`]), and the newest copy/replay of it submitted since its last
+/// present, if any, is the frame's colour without the interface (together with
+/// the paired Pass 1 [`UiLayer`], if captured). Called for every present, frame
 /// generation or not: a copy is never left for a later frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> (Option<ID3D12Resource>, Option<UiLayer>) {
+pub(crate) fn presented(shown: &ID3D12Resource) -> (Option<Arc<ID3D12Resource>>, Option<UiLayer>) {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let (first, ui_layer) = match Ring::present(&HUD_RING, &SCENE_RING, shown_addr) {
+    let (first, ui_layer) = match lock(&HUD_STATE).present(shown_addr) {
         Some((h, u)) => (Some(h), u),
         None => (None, None),
     };
@@ -1007,8 +1177,8 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> (Option<ID3D12Resource>, Opti
     } else {
         drop(report);
     }
-    // Every 60 seconds (info): exact Pass 1 interface layer counters.
-    if wanted() && ui_layer_wanted() {
+    // Every 60 seconds (info): Pass 1/Pass 2 coverage and disjoint per-generation buckets.
+    if wanted() {
         static UI_REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         let mut ui_report = lock(&UI_REPORT);
         match *ui_report {
@@ -1019,18 +1189,38 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> (Option<ID3D12Resource>, Opti
                 *ui_report = Some(now);
                 drop(ui_report);
                 let take = |n: usize| UI_COUNTS[n].swap(0, Ordering::Relaxed);
-                let (captured, drawn, missing, busy) = (
-                    take(UI_CAPTURED),
-                    take(UI_DRAWN),
-                    take(UI_MISSING),
-                    take(UI_BUSY),
-                );
-                if captured != 0 || drawn != 0 || missing != 0 || busy != 0 {
+                let captured = take(UI_CAPTURED);
+                let replayed = take(UI_REPLAYED);
+                let stale_replay = take(UI_STALE_REPLAY);
+                let skip_cap = take(UI_SKIP_CAP);
+                let skip_rep = take(UI_SKIP_REP);
+                let busy = take(UI_BUSY);
+                let skipped_gen = take(UI_SKIPPED_GEN);
+                let drawn = take(UI_GEN_DRAWN);
+                let no_layer = take(UI_GEN_NO_LAYER);
+                let no_hudless = take(UI_GEN_NO_HUDLESS);
+                let hudless_mismatch = take(UI_GEN_HUDLESS_MISMATCH);
+                let planes_over = take(UI_GEN_PLANES_OVER);
+                let failure = take(UI_GEN_FAILURE);
+                let disabled = take(UI_GEN_DISABLED);
+                let total_gen = drawn + no_layer + no_hudless + hudless_mismatch + planes_over + failure + disabled;
+                if captured != 0 || replayed != 0 || stale_replay != 0 || total_gen != 0 || busy != 0 {
                     tracing::info!(
                         captured,
-                        drawn,
-                        missing,
+                        replayed,
+                        stale_replay,
+                        skip_cap,
+                        skip_rep,
                         busy,
+                        total_gen,
+                        drawn,
+                        no_layer,
+                        no_hudless,
+                        hudless_mismatch,
+                        planes_over,
+                        failure,
+                        disabled,
+                        skipped_gen,
                         "frame generation: interface layers, last 60 seconds"
                     );
                 }
@@ -1047,17 +1237,14 @@ mod tests {
     use super::*;
 
     const SIZE: [u32; 2] = [3840, 2160];
-    const SLOTS: [usize; 4] = [0, 1, 2, 3];
-
-    fn scene(sr: &Mutex<Ring<usize>>, list_id: u64, tgt: usize) -> Result<Guard<'_, usize>, ReserveErr> { Ring::reserve_scene(sr, list_id, tgt, SIZE, 26, || Some(SLOTS)) }
-    fn sdr<'a>(hr: &'a Mutex<Ring<usize>>, sr: &Mutex<Ring<usize>>, shown: usize) -> Result<Guard<'a, usize>, ReserveErr> { Ring::reserve_output(hr, sr, shown, SIZE, 28, false, None, None, || Some(SLOTS)) }
-    fn replay<'a>(sr: &'a Mutex<Ring<usize>>, hr: &'a Mutex<Ring<usize>>, list_id: u64, src: usize, shown: usize) -> Result<ReplayGuard<'a, usize>, ReserveErr> {
-        Ring::begin_replay(sr, list_id, src, |lid, ui| Ring::reserve_output(hr, sr, shown, SIZE, 24, true, Some(lid), ui, || Some(SLOTS)))
-    }
 
     #[test]
     fn classifies_sdr_and_hdr_pipelines_and_patches_table_words() {
-        for (pair, kind) in [(INTERFACE_COMPOSITE, PipelineKind::SdrInterfaceComposite), (HDR_INTERFACE_COMPOSITE, PipelineKind::HdrInterfaceComposite), (HDR_DISPLAY_OUTPUT, PipelineKind::HdrDisplayOutput)] {
+        for (pair, kind) in [
+            (INTERFACE_COMPOSITE, PipelineKind::SdrInterfaceComposite),
+            (HDR_INTERFACE_COMPOSITE, PipelineKind::HdrInterfaceComposite),
+            (HDR_DISPLAY_OUTPUT, PipelineKind::HdrDisplayOutput),
+        ] {
             assert_eq!(classify_hashes(pair), kind);
             assert_eq!(classify_hashes([pair[1], pair[0]]), kind);
         }
@@ -1065,121 +1252,6 @@ mod tests {
         assert_eq!(classify_hashes([HDR_INTERFACE_COMPOSITE[0], HDR_DISPLAY_OUTPUT[1]]), PipelineKind::Other);
         assert_eq!(patch_hdr_table_words(&[100, 101, 102, 103, 104], 5, 999, 777), vec![100, 101, 777, 103, 104]);
         assert_eq!(patch_hdr_table_words(&[100], 5, 999, 777), vec![100, 999, 777, 999, 999]);
-    }
-
-    #[test]
-    fn hdr_scene_lifecycle_same_list_cross_list_pipelined_and_cancel() {
-        let (sr, hr) = (Mutex::new(Ring::new()), Mutex::new(Ring::new()));
-        let g1 = scene(&sr, 0, 0x1000).unwrap();
-        let (s1_tex, s1_id) = (g1.texture, g1.commit());
-        assert_eq!(scene(&sr, s1_id, 0x1000).err(), Some(ReserveErr::Deduplicated));
-        let r1 = replay(&sr, &hr, s1_id, 0x1000, 0x9000).unwrap();
-        assert_eq!(r1.scene, s1_tex);
-        let g2 = scene(&sr, 0, 0x1000).unwrap();
-        assert_ne!(g2.texture, s1_tex);
-        let (h1_id, same) = r1.commit();
-        assert!(same);
-        lock(&hr).promote(h1_id, &mut Vec::new());
-        assert_eq!(Ring::present(&hr, &sr, 0x9000), Some((1, None)));
-        let _ = lock(&sr).cancel(g2.commit());
-        assert!(lock(&sr).pending.is_empty());
-
-        let g3 = scene(&sr, 0, 0x2000).unwrap();
-        let (s3_tex, s3_id) = (g3.texture, g3.commit());
-        let r3 = replay(&sr, &hr, 0, 0x2000, 0x9001).unwrap();
-        lock(&sr).promote(s3_id, &mut Vec::new());
-        drop(r3);
-        assert_eq!(lock(&sr).submitted.len(), 1);
-        let r3_retry = replay(&sr, &hr, 0, 0x2000, 0x9001).unwrap();
-        assert_eq!(r3_retry.scene, s3_tex);
-        if let Some(lid) = lock(&hr).cancel(r3_retry.commit().0) { lock(&sr).leased.retain(|l| l.lease_id != lid); }
-        assert!(lock(&hr).pending.is_empty() && lock(&sr).leased.is_empty());
-    }
-
-    #[test]
-    fn concurrent_scene_ring_barrier_reservation_and_exhaustion() {
-        let (sr, barrier) = (Mutex::new(Ring::new()), Barrier::new(4));
-        for _ in 0..128 {
-            let (sr_ref, b_ref) = (&sr, &barrier);
-            let slots: Vec<usize> = std::thread::scope(|s| {
-                let hs: Vec<_> = (0..4).map(|t| s.spawn(move || {
-                    b_ref.wait();
-                    let g = scene(sr_ref, 0, 0x1000 + t).unwrap();
-                    let slot = g.texture;
-                    b_ref.wait();
-                    if t == 0 { assert_eq!(scene(sr_ref, 0, 0x5000).err(), Some(ReserveErr::Busy)); }
-                    b_ref.wait();
-                    if t == 3 { drop(g); } else { let _ = lock(sr_ref).cancel(g.commit()); }
-                    slot
-                })).collect();
-                hs.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            assert_eq!(slots.into_iter().fold(0u8, |m, s| m | (1 << s)), 0b1111);
-            assert!(lock(&sr).pending.is_empty());
-        }
-    }
-
-    #[test]
-    fn concurrent_target_dedup_barrier_race_and_rollback() {
-        let (sr, barrier) = (Mutex::new(Ring::new()), Barrier::new(2));
-        for round in 0..128usize {
-            let (target, sr_ref, b_ref) = (0x7000 + round, &sr, &barrier);
-            let res: Vec<Option<u64>> = std::thread::scope(|s| {
-                let hs: Vec<_> = (0..2).map(|_| s.spawn(move || {
-                    b_ref.wait();
-                    let r = scene(sr_ref, 0, target);
-                    b_ref.wait();
-                    match r {
-                        Ok(g) => {
-                            assert_eq!(lock(sr_ref).pending.len(), 1);
-                            if round % 2 == 0 { drop(g); Some(0) } else { Some(g.commit()) }
-                        }
-                        Err(e) => { assert_eq!(e, ReserveErr::Deduplicated); None }
-                    }
-                })).collect();
-                hs.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            assert_eq!(res.iter().filter(|r| r.is_some()).count(), 1);
-            let winner = res.into_iter().flatten().next().unwrap();
-            if winner == 0 { drop(scene(&sr, 0, target).unwrap()); } else {
-                lock(&sr).promote(winner, &mut Vec::new());
-                assert_eq!(scene(&sr, 0, target).err(), Some(ReserveErr::Deduplicated));
-                lock(&sr).submitted.clear();
-            }
-        }
-    }
-
-    #[test]
-    fn concurrent_hdr_replay_and_sdr_output_barrier_race_with_drop_rollback() {
-        let (sr, hr, barrier) = (Mutex::new(Ring::new()), Mutex::new(Ring::new()), Barrier::new(2));
-        for _ in 0..128 {
-            for tgt in [0xA000, 0xB000] {
-                let id = scene(&sr, 0, tgt).unwrap().commit();
-                lock(&sr).promote(id, &mut Vec::new());
-            }
-            let (out0, out1, id1) = std::thread::scope(|s| {
-                let h0 = s.spawn(|| { barrier.wait(); let r0 = replay(&sr, &hr, 0, 0xA000, 0xF000).unwrap(); let out = r0.output; barrier.wait(); assert_eq!(lock(&hr).pending.len(), 2); drop(r0); out });
-                let h1 = s.spawn(|| { barrier.wait(); let r1 = replay(&sr, &hr, 0, 0xB000, 0xF001).unwrap(); let out = r1.output; barrier.wait(); (out, r1.commit().0) });
-                let (o0, (o1, id1)) = (h0.join().unwrap(), h1.join().unwrap());
-                (o0, o1, id1)
-            });
-            assert_ne!(out0, out1);
-            assert_eq!(lock(&hr).pending.len(), 1);
-            let retry = replay(&sr, &hr, 0, 0xA000, 0xF000).unwrap();
-            assert_ne!(retry.output, out1);
-            lock(&hr).promote(id1, &mut Vec::new());
-            lock(&hr).promote(retry.commit().0, &mut Vec::new());
-            assert_eq!(Ring::present(&hr, &sr, 0xF001), Some((out1, None)));
-            assert!(Ring::present(&hr, &sr, 0xF000).is_some());
-
-            let (sdr0, sdr1) = std::thread::scope(|s| {
-                let a = s.spawn(|| { barrier.wait(); let g = sdr(&hr, &sr, 0xE000).unwrap(); let t = g.texture; barrier.wait(); drop(g); t });
-                let b = s.spawn(|| { barrier.wait(); let g = sdr(&hr, &sr, 0xE001).unwrap(); let t = g.texture; barrier.wait(); let _ = lock(&hr).cancel(g.commit()); t });
-                (a.join().unwrap(), b.join().unwrap())
-            });
-            assert_ne!(sdr0, sdr1);
-            assert!(lock(&hr).pending.is_empty() && lock(&sr).leased.is_empty());
-        }
     }
 
     #[test]
@@ -1197,8 +1269,8 @@ mod tests {
     }
 
     #[test]
-    fn ui_pool_refcount_reuse_cap_and_format_reset() {
-        let mut pool: UiPool<usize> = UiPool::new();
+    fn arc_pool_refcount_reuse_cap_and_format_reset() {
+        let mut pool: ArcPool<usize> = ArcPool::new();
         let mut next_id = 0usize;
         let mut make = || {
             let id = next_id;
@@ -1206,46 +1278,194 @@ mod tests {
             Some(id)
         };
         // Acquire up to cap while all slots remain in-flight (held by caller).
-        let mut held: Vec<Arc<usize>> = (0..UI_POOL_MAX)
-            .map(|_| pool.acquire(SIZE, 28, &mut make).expect("slot"))
+        let mut held: Vec<Arc<usize>> = (0..POOL_MAX)
+            .map(|_| pool.acquire(SIZE, 28, false, &mut make).expect("slot"))
             .collect();
-        assert!(pool.acquire(SIZE, 28, &mut make).is_none(), "capped while all in-flight");
+        assert_eq!(pool.acquire(SIZE, 28, false, &mut make), Err(ReserveErr::Busy));
         // Drop one in-flight clone -> strong_count returns to 1 -> reused without new allocation.
         let freed_id = *held.remove(2);
-        let reused = pool.acquire(SIZE, 28, || panic!("must reuse idle slot")).expect("reused");
+        let reused = pool
+            .acquire(SIZE, 28, false, || panic!("must reuse idle slot"))
+            .expect("reused");
         assert_eq!(*reused, freed_id);
-        // Changing format resets pool without invalidating existing in-flight Arcs.
-        let fresh = pool.acquire([1920, 1080], 28, &mut make).expect("resized");
-        assert_ne!(*fresh, freed_id);
-        assert_eq!(held.len(), UI_POOL_MAX - 1);
+        // Upgrading to render_target resets the pool without invalidating in-flight Arcs.
+        let rt_slot = pool.acquire(SIZE, 28, true, &mut make).expect("rt upgrade");
+        assert_ne!(*rt_slot, freed_id);
+        // Changing size resets the pool without invalidating in-flight Arcs.
+        let resized = pool.acquire([1920, 1080], 28, true, &mut make).expect("resized");
+        assert_ne!(*resized, *rt_slot);
+        assert_eq!(held.len(), POOL_MAX - 1);
     }
 
     #[test]
-    fn hdr_ui_layer_pairs_with_scene_and_survives_rollback() {
-        let (sr, hr): (Mutex<Ring<usize, usize>>, Mutex<Ring<usize, usize>>) =
-            (Mutex::new(Ring::new()), Mutex::new(Ring::new()));
-        let mut g = Ring::reserve_scene(&sr, 0, 0x3000, SIZE, 26, || Some(SLOTS)).unwrap();
-        g.attach_ui(42);
-        let s_id = g.commit();
-        lock(&sr).promote(s_id, &mut Vec::new());
+    fn scene_snaps_reuses_per_source_and_caps_at_four() {
+        let mut snaps: SceneSnaps<usize> = SceneSnaps::new();
+        let mut next = 10usize;
+        let mut make = || {
+            let v = next;
+            next += 1;
+            Some(v)
+        };
+        let a = snaps.get_or_make(0x1000, SIZE, 26, &mut make).unwrap();
+        assert_eq!(snaps.get_or_make(0x1000, SIZE, 26, || panic!("must reuse")).unwrap(), a);
+        // Format/size change for same src_addr replaces the entry cleanly.
+        let a2 = snaps.get_or_make(0x1000, [1920, 1080], 26, &mut make).unwrap();
+        assert_ne!(a2, a);
+        assert_eq!(snaps.entries.len(), 1);
+        for i in 1..=5 {
+            snaps.get_or_make(0x1000 + i, SIZE, 26, &mut make).unwrap();
+        }
+        assert_eq!(snaps.entries.len(), 4);
+    }
 
-        // Rollback a failed replay -> paired UI layer is restored with the scene entry.
-        let r_aborted = Ring::begin_replay(&sr, 0, 0x3000, |lid, ui| {
-            assert_eq!(ui, Some(42));
-            Ring::reserve_output(&hr, &sr, 0x9900, SIZE, 24, true, Some(lid), ui, || Some(SLOTS))
-        })
-        .unwrap();
-        drop(r_aborted);
+    #[test]
+    fn hdr_out_of_order_recording_pass2_before_pass1_pairs_at_submit() {
+        let mut state: HudState<usize, u32> = HudState::new();
+        let mut next = 100usize;
+        let mut make = || {
+            let v = next;
+            next += 1;
+            Some(v)
+        };
+        // Worker C records Pass 2 (`HDR_DISPLAY_OUTPUT`) BEFORE Worker B records Pass 1 (`HDR_INTERFACE_COMPOSITE`).
+        let (hud_id, hud_tex) = state.reserve_hud(0x9000, SIZE, 24, true, Some(0xD55D), &mut make).unwrap();
+        // Worker B records Pass 1 afterwards with its exact UI layer `42`.
+        let snap_id = state.record_snap(0xD55D, Some(42));
+        // On submission (GPU execution order on `queues[GRAPHICS]`), List_Pass1 submits before List_Pass2.
+        state.submit_snap(snap_id);
+        assert_eq!(state.submit_hud(hud_id), SubmitOutcome::HdrPaired);
+        let (got_tex, got_ui) = state.present(0x9000).expect("paired hudless + ui");
+        assert_eq!(*got_tex, *hud_tex);
+        assert_eq!(got_ui, Some(42));
+    }
 
-        // Retried replay carries the exact same paired UI layer to present().
-        let r_ok = Ring::begin_replay(&sr, 0, 0x3000, |lid, ui| {
-            Ring::reserve_output(&hr, &sr, 0x9900, SIZE, 24, true, Some(lid), ui, || Some(SLOTS))
-        })
-        .unwrap();
-        let out_slot = r_ok.output;
-        let (h_id, _) = r_ok.commit();
-        lock(&hr).promote(h_id, &mut Vec::new());
-        assert_eq!(Ring::present(&hr, &sr, 0x9900), Some((out_slot, Some(42))));
+    #[test]
+    fn hdr_pipelined_next_frame_pass1_survives_current_present() {
+        let mut state: HudState<usize, u32> = HudState::new();
+        let mut next = 1usize;
+        let mut make = || {
+            let v = next;
+            next += 1;
+            Some(v)
+        };
+        // Frame N records & submits Pass 1 + Pass 2 targeting backbuffer A.
+        let s_n = state.record_snap(0xD55D, Some(10));
+        let (h_n, tex_n) = state.reserve_hud(0xA000, SIZE, 24, true, Some(0xD55D), &mut make).unwrap();
+        state.submit_snap(s_n);
+        assert_eq!(state.submit_hud(h_n), SubmitOutcome::HdrPaired);
+
+        // Frame N+1 submits its Pass 1 BEFORE Frame N calls present() (pipelining across backbuffers A & B).
+        let s_n1 = state.record_snap(0xD55D, Some(11));
+        state.submit_snap(s_n1);
+
+        // Frame N presents backbuffer A: must return Frame N's `(tex_n, Some(10))` and NOT wipe `fresh_snaps`!
+        let (got_n, ui_n) = state.present(0xA000).expect("frame N");
+        assert_eq!(*got_n, *tex_n);
+        assert_eq!(ui_n, Some(10));
+        drop(got_n);
+
+        // Frame N+1 records & submits Pass 2 targeting backbuffer B -> pairs with Frame N+1's UI `11`!
+        let (h_n1, tex_n1) = state.reserve_hud(0xB000, SIZE, 24, true, Some(0xD55D), &mut make).unwrap();
+        assert_eq!(state.submit_hud(h_n1), SubmitOutcome::HdrPaired);
+        let (got_n1, ui_n1) = state.present(0xB000).expect("frame N+1");
+        assert_eq!(*got_n1, *tex_n1);
+        assert_eq!(ui_n1, Some(11));
+    }
+
+    #[test]
+    fn hdr_pass2_without_pass1_is_discarded_as_stale() {
+        let mut state: HudState<usize, u32> = HudState::new();
+        let mut next = 1usize;
+        let mut make = || {
+            let v = next;
+            next += 1;
+            Some(v)
+        };
+        // Frame 1 paired cleanly and consumed `fresh_snaps[0xD55D]`.
+        let s1 = state.record_snap(0xD55D, Some(7));
+        let (h1, _) = state.reserve_hud(0xA000, SIZE, 24, true, Some(0xD55D), &mut make).unwrap();
+        state.submit_snap(s1);
+        assert_eq!(state.submit_hud(h1), SubmitOutcome::HdrPaired);
+        assert!(state.present(0xA000).is_some());
+
+        // Frame 2 runs Pass 2 WITHOUT Pass 1 -> MUST NOT reuse Frame 1's scene snapshot!
+        let (h2, _) = state.reserve_hud(0xB000, SIZE, 24, true, Some(0xD55D), &mut make).unwrap();
+        assert_eq!(state.submit_hud(h2), SubmitOutcome::HdrStaleDiscarded);
+        assert!(state.present(0xB000).is_none());
+    }
+
+    #[test]
+    fn hdr_same_list_submit_order_cancel_rollback_and_multi_backbuffer_present() {
+        let state: Mutex<HudState<usize, u32>> = Mutex::new(HudState::new());
+        let next = std::sync::atomic::AtomicUsize::new(1);
+        let make = || Some(next.fetch_add(1, Ordering::Relaxed));
+
+        // Uncommitted HudGuard cancels on drop and frees its pool slot immediately.
+        {
+            let (id, tex) = lock(&state).reserve_hud(0x9000, SIZE, 24, true, Some(0x1000), make).unwrap();
+            let guard = HudGuard { state: &state, id, texture: tex, committed: false };
+            assert_eq!(lock(&state).hud_pending.len(), 1);
+            drop(guard);
+        }
+        assert!(lock(&state).hud_pending.is_empty());
+
+        // Same-list Pass 1 + Pass 2: `submit_snap` then `submit_hud` pairs cleanly, and
+        // `present(A)` leaves backbuffer `B` untouched.
+        let s_a = lock(&state).record_snap(0x1000, Some(100));
+        let (h_a, tex_a) = lock(&state).reserve_hud(0xA000, SIZE, 24, true, Some(0x1000), make).unwrap();
+        lock(&state).submit_snap(s_a);
+        assert_eq!(lock(&state).submit_hud(h_a), SubmitOutcome::HdrPaired);
+
+        let s_b = lock(&state).record_snap(0x1000, Some(200));
+        let (h_b, tex_b) = lock(&state).reserve_hud(0xB000, SIZE, 24, true, Some(0x1000), make).unwrap();
+        lock(&state).submit_snap(s_b);
+        assert_eq!(lock(&state).submit_hud(h_b), SubmitOutcome::HdrPaired);
+
+        let (pa, uia) = lock(&state).present(0xA000).unwrap();
+        assert_eq!((*pa, uia), (*tex_a, Some(100)));
+        let (pb, uib) = lock(&state).present(0xB000).unwrap();
+        assert_eq!((*pb, uib), (*tex_b, Some(200)));
+
+        // Cancel a pending snap so it never marks `fresh_snaps`.
+        let s_c = lock(&state).record_snap(0x2000, Some(300));
+        lock(&state).cancel_snap(s_c);
+        lock(&state).submit_snap(s_c);
+        let (h_c, _) = lock(&state).reserve_hud(0xC000, SIZE, 24, true, Some(0x2000), make).unwrap();
+        assert_eq!(lock(&state).submit_hud(h_c), SubmitOutcome::HdrStaleDiscarded);
+    }
+
+    #[test]
+    fn concurrent_hud_state_out_of_order_workers() {
+        let state: Mutex<HudState<usize, u32>> = Mutex::new(HudState::new());
+        let barrier = Barrier::new(2);
+        let next = std::sync::atomic::AtomicUsize::new(1);
+        for frame in 0..128u32 {
+            let target = if frame % 2 == 0 { 0xA000 } else { 0xB000 };
+            let (snap_id, hud_id, hud_tex) = std::thread::scope(|s| {
+                let b1 = s.spawn(|| {
+                    barrier.wait();
+                    lock(&state).record_snap(0xD55D, Some(frame))
+                });
+                let b2 = s.spawn(|| {
+                    barrier.wait();
+                    lock(&state)
+                        .reserve_hud(target, SIZE, 24, true, Some(0xD55D), || {
+                            Some(next.fetch_add(1, Ordering::Relaxed))
+                        })
+                        .unwrap()
+                });
+                let sid = b1.join().unwrap();
+                let (hid, htex) = b2.join().unwrap();
+                (sid, hid, htex)
+            });
+            lock(&state).submit_snap(snap_id);
+            assert_eq!(lock(&state).submit_hud(hud_id), SubmitOutcome::HdrPaired);
+            let (got_tex, got_ui) = lock(&state).present(target).expect("paired");
+            assert_eq!(*got_tex, *hud_tex);
+            assert_eq!(got_ui, Some(frame));
+        }
+        assert!(lock(&state).hud_pending.is_empty());
+        assert!(lock(&state).hud_submitted.is_empty());
     }
 }
 
