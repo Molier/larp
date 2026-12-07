@@ -70,7 +70,7 @@ fn pq_with(format: DXGI_FORMAT, hdr_active: bool) -> bool {
 }
 
 fn pq(format: DXGI_FORMAT) -> bool {
-    pq_with(format, crate::hdr::active())
+    pq_with(format, crate::hdr::hdr_active())
 }
 
 #[cfg(test)]

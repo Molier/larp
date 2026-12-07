@@ -2292,6 +2292,7 @@ pub(crate) fn present(
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
+                        }
                     }
                     Of::Fsr(context) => {
                         // DittoSR's generation ignores the picture without the
@@ -2337,7 +2338,7 @@ pub(crate) fn present(
                             let generated = &pictures.generated[..1];
                             match exact_ui {
                                 Some(ui) => {
-                                    let max_ui_nits = (crate::hdr::look().ui_white * 3.0).max(600.0);
+                                    let max_ui_nits = (crate::hdr::paper_white() * 3.0).max(600.0);
                                     match crate::mvfg::interface_layer(
                                         list,
                                         &pictures.kept,
@@ -2373,7 +2374,7 @@ pub(crate) fn present(
                                     }
                                 }
                                 None => {
-                                    if want_ui_layer && crate::hdr::active() {
+                                    if want_ui_layer && crate::hdr::hdr_active() {
                                         crate::hudless::note_ui_layer_missing();
                                     }
                                     if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
@@ -2384,7 +2385,7 @@ pub(crate) fn present(
                                     }
                                 }
                             }
-                        } else if want_ui_layer && crate::hdr::active() {
+                        } else if want_ui_layer && crate::hdr::hdr_active() {
                             crate::hudless::note_ui_layer_missing();
                         }
                     }
