@@ -17477,6 +17477,7 @@ pub(crate) mod pix_test_support {
             card_reads: Mutex::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
+            hdr_scene: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),
