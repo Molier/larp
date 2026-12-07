@@ -10114,10 +10114,11 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(list.list.cast().ok());
-                // Frame generation's colour without the interface: a copy this list recorded
-                // before the title's interface composite is the frame's (`crate::hudless`).
-                crate::hudless::submitted(list.take_hudless());
+                // Frame generation's colour without the interface: promote Pass 1's HDR
+                // scene/UI snapshot first so a same-list Pass 2 replay pairs with it in
+                // GPU execution order (`crate::hudless`).
                 crate::hudless::submitted_hdr_scene(list.take_hdr_scene());
+                crate::hudless::submitted(list.take_hudless());
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and

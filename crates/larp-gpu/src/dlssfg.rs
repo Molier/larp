@@ -812,6 +812,9 @@ static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
+/// HDR10 exact UI-layer mode: frames whose generation was skipped because Pass 1's
+/// snapshot and interface layer were not both ready (the title's own picture shown).
+static SKIPPED_EXACT: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -1686,6 +1689,40 @@ fn use_ui_layer(generator: Generator, mode: crate::hudless::UiLayerMode, hud_rec
     }
 }
 
+/// In HDR10 exact UI-layer mode (`hdr::hdr_active() && want_ui_layer && over.is_empty()`),
+/// returns `None` when both a fitting HUD-less picture and Pass 1's UI layer are ready
+/// for exact `PASS == 8` compositing; otherwise returns the exact missing-input bucket
+/// so the caller skips generation cleanly (never falling back to the Diff recomposite and
+/// never feeding the UI-bearing `pictures.kept` to the generator).
+/// Ported from 743891c.
+fn hdr_exact_missing(
+    has_hudless: bool,
+    bare_fits: bool,
+    has_ui_layer: bool,
+) -> Option<crate::hudless::GenBucket> {
+    if !has_hudless {
+        Some(crate::hudless::GenBucket::NoHudless)
+    } else if !bare_fits {
+        Some(crate::hudless::GenBucket::HudlessMismatch)
+    } else if !has_ui_layer {
+        Some(crate::hudless::GenBucket::NoLayer)
+    } else {
+        None
+    }
+}
+
+/// Whether the HUD-less picture `hudless` can stand in for `kept` in the exact
+/// composite: the recomposite's pass is usable and the two are the same picture.
+/// Ported from 743891c.
+fn hudless_bare_fits(hudless: &ID3D12Resource, kept: &ID3D12Resource) -> bool {
+    if !crate::mvfg::interface_ready() {
+        return false;
+    }
+    // SAFETY: live D3D12 resources from the active frame.
+    let (a, b) = unsafe { (hudless.GetDesc(), kept.GetDesc()) };
+    (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+}
+
 // `hud_recomposite` and `fg_flag` below are not this PR's own work: carried
 // over from ZerefDragnee1l's closed upstream PR #1584 (`fix(gpu): add
 // fence/lease HUDless capture, bar repaint, and MVFG vector sizing`, commit
@@ -2225,6 +2262,20 @@ pub(crate) fn present(
     let (hudless, ui_layer) = if over.is_empty() { (hudless, ui_layer) } else { (None, None) };
     let hud_recomp = hud_recomposite();
     let want_ui_layer = over.is_empty() && use_ui_layer(generator, crate::hudless::ui_layer_mode(), hud_recomp);
+    let bare_fits = hudless.as_deref().is_some_and(|h| hudless_bare_fits(h, &pictures.kept));
+    let fit_bare = bare_fits.then_some(hudless.as_deref()).flatten();
+    let mut gen_bucket: Option<crate::hudless::GenBucket> = None;
+    // In HDR10 exact mode, never fall back to the Diff (`PASS == 7`) recomposite and
+    // never feed the UI-bearing `pictures.kept` into the generator: if the pair
+    // `(bare, ui_layer)` is not ready, skip generation cleanly and let the title's own
+    // present show its picture (`crate::hudless` pairs them at submission time).
+    if want_ui_layer && crate::hdr::hdr_active() {
+        if let Some(bucket) = hdr_exact_missing(hudless.is_some(), bare_fits, ui_layer.is_some()) {
+            crate::hudless::note_gen_bucket(bucket);
+            crate::hudless::note_gen_skipped();
+            return aside(p, &SKIPPED_EXACT);
+        }
+    }
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2284,7 +2335,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_deref(),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -2304,14 +2355,11 @@ pub(crate) fn present(
                         // FSR FG also generates strictly from the HUD-less picture for
                         // non-DittoSR libraries and composites the untouched interface
                         // on top.
-                        let bare = hudless.as_ref().filter(|h| {
-                            (context.library() == crate::ffx::Library::Ditto || hud_recomp || exact_ui.is_some())
-                                && crate::mvfg::interface_ready()
-                                && {
-                                    let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                    (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                                }
-                        });
+                        let bare = (context.library() == crate::ffx::Library::Ditto
+                            || hud_recomp
+                            || exact_ui.is_some())
+                            .then_some(fit_bare)
+                            .flatten();
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -2332,7 +2380,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_deref(),
                         };
                         if let (None, Some(bare)) = (&failure, bare) {
                             let generated = &pictures.generated[..1];
@@ -2350,7 +2398,7 @@ pub(crate) fn present(
                                         max_ui_nits,
                                     ) {
                                         Ok(()) => {
-                                            crate::hudless::note_ui_layer_drawn();
+                                            gen_bucket = Some(crate::hudless::GenBucket::Drawn);
                                             static ONCE: AtomicBool = AtomicBool::new(false);
                                             if !ONCE.swap(true, Relaxed) {
                                                 tracing::info!(
@@ -2362,7 +2410,7 @@ pub(crate) fn present(
                                             }
                                         }
                                         Err(why) => {
-                                            crate::hudless::note_ui_layer_missing();
+                                            gen_bucket = Some(crate::hudless::GenBucket::Failure);
                                             static SAID: AtomicBool = AtomicBool::new(false);
                                             if !SAID.swap(true, Relaxed) {
                                                 tracing::warn!(
@@ -2374,9 +2422,11 @@ pub(crate) fn present(
                                     }
                                 }
                                 None => {
-                                    if want_ui_layer && crate::hdr::hdr_active() {
-                                        crate::hudless::note_ui_layer_missing();
-                                    }
+                                    gen_bucket = Some(if !want_ui_layer {
+                                        crate::hudless::GenBucket::Disabled
+                                    } else {
+                                        crate::hudless::GenBucket::NoLayer
+                                    });
                                     if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
                                         static SAID: AtomicBool = AtomicBool::new(false);
                                         if !SAID.swap(true, Relaxed) {
@@ -2385,8 +2435,10 @@ pub(crate) fn present(
                                     }
                                 }
                             }
-                        } else if want_ui_layer && crate::hdr::hdr_active() {
-                            crate::hudless::note_ui_layer_missing();
+                        } else if want_ui_layer {
+                            // The pair was ready (HDR10 exact mode skips earlier when it
+                            // is not) but the generation itself failed: nothing to draw on.
+                            gen_bucket = Some(crate::hudless::GenBucket::Failure);
                         }
                     }
                     Of::Mvfg(context) => {
@@ -2441,6 +2493,7 @@ pub(crate) fn present(
         None => {}
     }
     if !ran {
+        crate::hudless::note_gen_bucket(crate::hudless::GenBucket::Failure);
         // Nothing of ours ran: the caller's copy shows the frame.
         give_up(
             generator,
@@ -2450,6 +2503,7 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     if feature.is_none() || failure.is_some() {
+        crate::hudless::note_gen_bucket(crate::hudless::GenBucket::Failure);
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
             static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
@@ -2480,6 +2534,13 @@ pub(crate) fn present(
         p.show(host, Shown::Kept);
         return true;
     }
+    crate::hudless::note_gen_bucket(gen_bucket.unwrap_or(if !over.is_empty() {
+        crate::hudless::GenBucket::PlanesOver
+    } else if want_ui_layer {
+        crate::hudless::GenBucket::NoLayer
+    } else {
+        crate::hudless::GenBucket::Disabled
+    }));
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
@@ -2798,6 +2859,18 @@ impl ForStreamline {
 #[cfg(test)]
 mod pacing_tests {
     use super::{Duration, anchor_wait_cap, clamp_step};
+
+    #[test]
+    fn hdr_exact_missing_classifies_every_missing_input_without_diff_fallback() {
+        use crate::hudless::GenBucket;
+        use super::hdr_exact_missing;
+        assert_eq!(hdr_exact_missing(false, false, false), Some(GenBucket::NoHudless));
+        assert_eq!(hdr_exact_missing(false, false, true), Some(GenBucket::NoHudless));
+        assert_eq!(hdr_exact_missing(true, false, false), Some(GenBucket::HudlessMismatch));
+        assert_eq!(hdr_exact_missing(true, false, true), Some(GenBucket::HudlessMismatch));
+        assert_eq!(hdr_exact_missing(true, true, false), Some(GenBucket::NoLayer));
+        assert_eq!(hdr_exact_missing(true, true, true), None);
+    }
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
