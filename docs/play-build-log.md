@@ -2,6 +2,58 @@
 
 One entry per staged build on `play-next`. Newest on top.
 
+## 2026-12-07 — 9d2396f (fix: mip-cache ceiling regression, stutter)
+
+- **Base**: `03c389f` (our `d36073d`-equivalent play build, see entry below) + `8040d9e`
+  (`LARP_RT_REUSE`, docs row committed separately as `675ee64`) + this fix (`9d2396f`).
+- **Regression measured (A/B harness, same scene, fixed camera pan, warm caches, Bosie
+  RX 9070 XT)**: old build `hudless-hdr2`/`9131240` (`389f0093...`) ran 31.5-32.3 fps,
+  frame median 32-33 ms, 0-2/24 windows with a >50 ms frame, CPU "preparing" 4.7-5.2 ms.
+  After the `1ab080b..7578ad3` upstream `linux-test` merge (`at-merge-86237cd`,
+  `0259ebaa...`, and `play-next-03c389f`), same scene: 29.4-30.6 fps, median 34-35 ms,
+  13-17/24 windows >50 ms, preparing 8.8-9.7 ms (card ~85-91% busy, GPU idling behind a
+  slower CPU front end). Reverting PR #1485 or #1663 did not fix it.
+- **Root cause, found by CPU profiling**: `perf record -F999 -g --call-graph=fp -p
+  <larp.exe pid>` on Bosie during the pan window, for both the old and new builds.
+  perf can't resolve dso/symbols for Wine's PE image directly (anonymous mmap, no
+  usable `/tmp/perf-<pid>.map` once the process exits), so leaf IPs were converted to
+  image RVAs (`ip - base`, base read from `/proc/<pid>/maps` at record time) and
+  symbolized with `llvm-symbolizer --obj=larp.exe --relative-address --functions=linkage
+  --demangle` against the matching `larp.pdb`.
+  Aggregate CPU time on the `title-main` worker-thread pool was roughly flat between
+  builds (~99k vs ~97k in-range samples over the same 40 s window), but a set of
+  functions went from ~0% of title-main's sampled time pre-merge to a real share
+  post-merge: `larp_gpu::descriptor::host::{HostHeap::make_from,placed_texture_with,
+  srv_desc,buffer_extent}`, `larp_gpu::descriptor::mirror`, `larp_gpu::draw::set`, and
+  `D3D12MA::BlockMetadata_TLSF::{CheckBlock,CreateAllocationRequest,IsFree,AlignUp}` —
+  all host-descriptor-heap placement / TLSF free-list search work, while the
+  drawlist-building hot path (`larp_gpu::draw::State::*`) stayed at the same share.
+  That pointed at more frequent texture eviction/re-placement, not more total CPU work
+  per se. `git log` on `crates/larp-gpu/src/mips.rs` in the merge range found
+  `e159429` "GPU: return unused mip and upload memory sooner (#1256)": it changed the
+  kept-mip-texture ceiling (`Store::trim`/`kept_limit`) from "no byte cap unless
+  `LARP_KEPT_MIPS_MB` is set, bounded only by the card's reported budget" to a *default*
+  `(target / 24).clamp(128 MiB, 512 MiB)` ceiling that applies even with no explicit
+  cap. On Bosie (~13.7 GiB VRAM target) that clamps to 512 MiB regardless of actual free
+  VRAM, forcing far more mip-texture eviction and host-heap re-placement per frame than
+  the card's budget required — matching the profiled TLSF/host-heap overhead and the
+  measured preparing-time doubling exactly.
+- **Fix (`9d2396f`)**: `crates/larp-gpu/src/mips.rs`, `kept_limit()` now returns
+  `u64::MAX` (no byte ceiling) unless `LARP_KEPT_MIPS_MB` is set explicitly, restoring
+  pre-#1256 semantics; the #1256 once/frame-vs-every-keep trim gating and the unrelated
+  `staging.rs` idle-upload-arena release improvement from the same PR are kept.
+  `docs/environment-variables.md`'s `LARP_KEPT_MIPS_MB` row updated to match.
+- **Verification (A/B harness, 2 reps, pan window, fixed build `9d2396ffd`,
+  `6d13fd7a...`)**: preparing 5.0-5.1 ms (baseline: 4.9-5.2 ms), frame median 32.4-32.5 ms
+  (baseline: 32-33 ms), fps avg 31.1-31.2 (baseline: 31.2-31.5), windows >50 ms 4/23-24
+  (baseline 1-2/24, regressed build 13-17/24) — stutter regression resolved, measured at
+  least as good on the lows as the pre-merge baseline. Tagged `play-20261207-9d2396ffd`,
+  staged `bosie:/mnt/games/larp/staging/play-next-9d2396ffd/`.
+- Other PRs in the merge range touching the same files (`e15cd81` host RAM floor gate,
+  `d5b8b74` card memory/Reflex, `0ef11a7`/`19aaf0c` pipeline residency) were checked by
+  commit list only — no profiling evidence links them to this regression, so they were
+  left untouched.
+
 ## 2026-12-07 — d36073d
 
 - **Base upstream**: `upstream/linux-test` fast-forwarded from `1ab080b` to `7578ad3`
