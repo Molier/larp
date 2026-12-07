@@ -66,15 +66,18 @@ float3 linear_to_pq(float3 nits) {
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        float alpha = saturate(col.a);
+        float3 straight = col.rgb / max(alpha, 1e-4);
+        float3 lin709 = pow(saturate(straight), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
+        col.a = alpha;
         return col;
     }
     if (exposure_mul != 1.0) {
@@ -429,5 +432,12 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn pq_and_scrgb_plane_shader_compiles_with_fxc() {
+        use windows::core::s;
+        assert!(crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).is_ok());
+        assert!(crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).is_ok());
     }
 }
