@@ -1741,13 +1741,23 @@ impl Store {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling,
-/// with a budget for the card's memory (`target`) or without one (then
-/// nothing is kept unless the limit asks for it).
+/// An explicit launch limit (`LARP_KEPT_MIPS_MB`) is the only byte ceiling on
+/// kept mip textures; with none, the store is bounded only by the
+/// card-budget `asked` eviction in [`Store::trim`] (as before #1256).
+///
+/// #1256 made this default to `(target / 24).clamp(128 MiB, 512 MiB)`, which
+/// on a card with several GiB of free VRAM clamped the mip cache to as
+/// little as 512 MiB. That forced far more textures to be evicted and
+/// re-placed into the host descriptor heap every frame than the actual
+/// card budget required, which measured as CPU-side "preparing" time per
+/// frame roughly doubling (profiled: new D3D12MA::BlockMetadata_TLSF /
+/// HostHeap::make_from / placed_texture_with time that the pre-#1256
+/// build never spent) -- see docs/play-build-log.md. If the system reports no
+/// card-memory budget, nothing is kept unless an explicit limit asks for it.
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
-        (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
+        (None, Some(_)) => u64::MAX,
         (None, None) => 0,
     }
 }
@@ -1774,10 +1784,10 @@ mod kept_cap_tests {
     use super::{kept_limit, parse_kept_cap};
 
     #[test]
-    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(Some(0), None), 128 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
+    fn the_mip_ceiling_is_unbounded_without_an_explicit_cap() {
+        assert_eq!(kept_limit(Some(0), None), u64::MAX);
+        assert_eq!(kept_limit(Some(7680 << 20), None), u64::MAX);
+        assert_eq!(kept_limit(Some(u64::MAX), None), u64::MAX);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
     }
