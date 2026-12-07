@@ -1826,10 +1826,16 @@ pub(crate) fn submission() {
 /// store is emptied right away rather than left to the next once-a-frame
 /// `trim()`, so the renderer rebuild's new render targets / upscaler
 /// context land with headroom under the card's budget instead of on top
-/// of a cache still holding what `Figures::target()` allows.
-pub(crate) fn frame_reset() {
+/// of a cache still holding what `Figures::target()` allows. Returns the
+/// bytes that were kept just before the empty, for the reset's own log
+/// line (`dlss::resetting`): how much this frees is otherwise unknown.
+pub(crate) fn frame_reset() -> u64 {
     let frame = crate::frame::current();
-    with_mips(|m| m.store.empty(frame));
+    with_mips(|m| {
+        let had = m.store.kept_bytes;
+        m.store.empty(frame);
+        had
+    })
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
