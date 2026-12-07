@@ -1670,6 +1670,52 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
+/// Whether `generator` uses Pass 1's exact captured interface layer (`PASS == 8`)
+/// when available: `LARP_FG_UI_LAYER=0` disables it; `=1` forces it for all
+/// generators; `auto` (default) enables it for FSR, DittoSR, and MVFG while
+/// leaving NVIDIA DLSS-G on its native `DLSSG.HUDLess` path unless
+/// `LARP_FG_HUD_RECOMPOSITE=1` is set.
+fn use_ui_layer(generator: Generator, mode: crate::hudless::UiLayerMode, hud_recomp: bool) -> bool {
+    match mode {
+        crate::hudless::UiLayerMode::Off => false,
+        crate::hudless::UiLayerMode::On => true,
+        crate::hudless::UiLayerMode::Auto => match generator {
+            Generator::Fsr | Generator::Ditto | Generator::Mvfg => true,
+            Generator::Dlss => hud_recomp,
+        },
+    }
+}
+
+// `hud_recomposite` and `fg_flag` below are not this PR's own work: carried
+// over from ZerefDragnee1l's closed upstream PR #1584 (`fix(gpu): add
+// fence/lease HUDless capture, bar repaint, and MVFG vector sizing`, commit
+// 18ec6ff), which this branch's base (#2294's head) does not have. Ported
+// only as far as needed to widen the existing DittoSR/FSR FG bare-picture
+// path to also accept the exact UI layer below; credit kept.
+/// Whether AMD FSR FG also generates strictly from the HUD-less picture for
+/// non-DittoSR libraries and recomposites the untouched interface on top via
+/// the Diff path (`LARP_FG_HUD_RECOMPOSITE=1`, off by default).
+fn hud_recomposite() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fg_flag("LARP_FG_HUD_RECOMPOSITE"))
+}
+
+/// An `LARP_FG_*` on/off switch: `1`/`on`/`true` (any case, `yes` too) is
+/// on; unset, empty or `0`/`off`/`false`/`no` is off; anything else is off
+/// and said once.
+fn fg_flag(name: &str) -> bool {
+    let Some(value) = std::env::var_os(name) else { return false };
+    let value = value.to_string_lossy().trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "0" | "off" | "false" | "no" => false,
+        "1" | "on" | "true" | "yes" => true,
+        _ => {
+            tracing::warn!("{name}={value}: not one of 1/on/true or 0/off/false; treated as off");
+            false
+        }
+    }
+}
+
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
@@ -1784,6 +1830,23 @@ fn dlssg_color_buffers_hdr_covers_scrgb_and_active_hdr10() {
     assert!(color_buffers_hdr(DXGI_FORMAT_R10G10B10A2_UNORM.0, true));
     assert!(color_buffers_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT.0, false));
     assert!(color_buffers_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT.0, true));
+}
+
+#[cfg(test)]
+#[test]
+fn ui_layer_policy_preserves_ngx_default_and_enables_fsr_mvfg_ditto() {
+    use crate::hudless::UiLayerMode::{Auto, Off, On};
+    for g in Generator::ALL {
+        assert!(!use_ui_layer(g, Off, false));
+        assert!(!use_ui_layer(g, Off, true));
+        assert!(use_ui_layer(g, On, false));
+        assert!(use_ui_layer(g, On, true));
+    }
+    assert!(use_ui_layer(Generator::Fsr, Auto, false));
+    assert!(use_ui_layer(Generator::Ditto, Auto, false));
+    assert!(use_ui_layer(Generator::Mvfg, Auto, false));
+    assert!(!use_ui_layer(Generator::Dlss, Auto, false));
+    assert!(use_ui_layer(Generator::Dlss, Auto, true));
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -2052,7 +2115,7 @@ pub(crate) fn present(
     // since its last present, if any, is it (`crate::hudless`). Consumed
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
+    let (hudless, ui_layer) = crate::hudless::presented(&shown.texture);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -2157,9 +2220,11 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
-    // The colour without the interface is only wanted where the interface is no
-    // plane of the present ([`crate::hudless`]).
-    let hudless = if over.is_empty() { hudless } else { None };
+    // The colour without the interface (and Pass 1's exact UI layer) is only wanted
+    // where the interface is no plane of the present ([`crate::hudless`]).
+    let (hudless, ui_layer) = if over.is_empty() { (hudless, ui_layer) } else { (None, None) };
+    let hud_recomp = hud_recomposite();
+    let want_ui_layer = over.is_empty() && use_ui_layer(generator, crate::hudless::ui_layer_mode(), hud_recomp);
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2207,6 +2272,7 @@ pub(crate) fn present(
                     )]);
                 }
                 zones.mark(list, feature.made_for.generator.card_name());
+                let exact_ui = want_ui_layer.then_some(ui_layer.as_ref()).flatten();
                 match &feature.of {
                     Of::Ngx(ngx) => {
                         let evaluation = Evaluation {
@@ -2226,18 +2292,24 @@ pub(crate) fn present(
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
-                        }
                     }
                     Of::Fsr(context) => {
                         // DittoSR's generation ignores the picture without the
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
+                        // With Pass 1's exact UI layer (`LARP_FG_UI_LAYER`, default on
+                        // for HDR10 single-plane) or `LARP_FG_HUD_RECOMPOSITE=1`, AMD
+                        // FSR FG also generates strictly from the HUD-less picture for
+                        // non-DittoSR libraries and composites the untouched interface
+                        // on top.
                         let bare = hudless.as_ref().filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                            }
+                            (context.library() == crate::ffx::Library::Ditto || hud_recomp || exact_ui.is_some())
+                                && crate::mvfg::interface_ready()
+                                && {
+                                    let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                                    (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                                }
                         });
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
@@ -2261,18 +2333,68 @@ pub(crate) fn present(
                             forward,
                             hudless: hudless.as_ref(),
                         };
-                        failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
                             let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
+                            match exact_ui {
+                                Some(ui) => {
+                                    let max_ui_nits = (crate::hdr::look().ui_white * 3.0).max(600.0);
+                                    match crate::mvfg::interface_layer(
+                                        list,
+                                        &pictures.kept,
+                                        bare,
+                                        ui,
+                                        generated,
+                                        size,
+                                        format,
+                                        max_ui_nits,
+                                    ) {
+                                        Ok(()) => {
+                                            crate::hudless::note_ui_layer_drawn();
+                                            static ONCE: AtomicBool = AtomicBool::new(false);
+                                            if !ONCE.swap(true, Relaxed) {
+                                                tracing::info!(
+                                                    picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                                                    ui = format_args!("{}x{} format {}", ui.size[0], ui.size[1], ui.format.0),
+                                                    "{} frame generation: exact Pass 1 interface layer drawn over generated picture (first time)",
+                                                    generator.name()
+                                                );
+                                            }
+                                        }
+                                        Err(why) => {
+                                            crate::hudless::note_ui_layer_missing();
+                                            static SAID: AtomicBool = AtomicBool::new(false);
+                                            if !SAID.swap(true, Relaxed) {
+                                                tracing::warn!(
+                                                    "{} frame generation: exact interface layer not drawn ({why})",
+                                                    generator.name()
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    if want_ui_layer && crate::hdr::active() {
+                                        crate::hudless::note_ui_layer_missing();
+                                    }
+                                    if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
+                                        static SAID: AtomicBool = AtomicBool::new(false);
+                                        if !SAID.swap(true, Relaxed) {
+                                            tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
+                                        }
+                                    }
                                 }
                             }
+                        } else if want_ui_layer && crate::hdr::active() {
+                            crate::hudless::note_ui_layer_missing();
                         }
                     }
                     Of::Mvfg(context) => {
+                        // Its generation is given the picture without the
+                        // interface too, and the interface is put back over its
+                        // frames, unmoved (`mvfg::interface_layer` or `mvfg::interface`),
+                        // when FSR FG's own 2x path in this match grows that
+                        // capability for Mvfg (not ported here: #2294's head has
+                        // no recomposite for this generator; out of scope).
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
@@ -2307,7 +2429,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), ui_layer)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
