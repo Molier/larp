@@ -511,3 +511,475 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     }
     first.map(|c| c.texture)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_complement_matches_grid(scissors: &[RECT], size: [u32; 2]) {
+        let out = complement(scissors, size);
+        let (w, h) = (size[0] as usize, size[1] as usize);
+        for r in &out {
+            assert!(
+                r.left >= 0
+                    && r.top >= 0
+                    && r.right <= size[0] as i32
+                    && r.bottom <= size[1] as i32,
+                "out-of-bounds rect {r:?} for size {size:?}"
+            );
+            assert!(r.left < r.right && r.top < r.bottom, "empty rect {r:?}");
+        }
+        for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                let (a, b) = (&out[i], &out[j]);
+                let disjoint = a.right <= b.left
+                    || b.right <= a.left
+                    || a.bottom <= b.top
+                    || b.bottom <= a.top;
+                assert!(disjoint, "overlapping output rects: {a:?} and {b:?}");
+            }
+        }
+        let mut expected_covered = vec![false; w * h];
+        for sc in scissors {
+            let x0 = sc.left.clamp(0, size[0] as i32) as usize;
+            let x1 = sc.right.clamp(0, size[0] as i32) as usize;
+            let y0 = sc.top.clamp(0, size[1] as i32) as usize;
+            let y1 = sc.bottom.clamp(0, size[1] as i32) as usize;
+            if x0 < x1 && y0 < y1 {
+                for y in y0..y1 {
+                    expected_covered[y * w + x0..y * w + x1].fill(true);
+                }
+            }
+        }
+        let mut actual_uncovered = vec![0u8; w * h];
+        for r in &out {
+            for y in r.top as usize..r.bottom as usize {
+                for x in r.left as usize..r.right as usize {
+                    actual_uncovered[y * w + x] += 1;
+                }
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let want = u8::from(!expected_covered[idx]);
+                assert_eq!(
+                    actual_uncovered[idx], want,
+                    "pixel ({x}, {y}) mismatch for scissors {scissors:?} size {size:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn complement_finds_cinematic_bars_and_ignores_full_scissor() {
+        let full = [RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        }];
+        assert!(complement(&full, [3840, 2160]).is_empty());
+
+        let letterbox = [RECT {
+            left: 0,
+            top: 104,
+            right: 3840,
+            bottom: 2056,
+        }];
+        assert_eq!(
+            complement(&letterbox, [3840, 2160]),
+            vec![
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 3840,
+                    bottom: 104
+                },
+                RECT {
+                    left: 0,
+                    top: 2056,
+                    right: 3840,
+                    bottom: 2160
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn complement_matches_reference_grid_across_overlapping_adjacent_clipped_and_cap() {
+        // Overlapping scissors.
+        assert_complement_matches_grid(
+            &[
+                RECT {
+                    left: 2,
+                    top: 3,
+                    right: 12,
+                    bottom: 11,
+                },
+                RECT {
+                    left: 7,
+                    top: 6,
+                    right: 17,
+                    bottom: 14,
+                },
+                RECT {
+                    left: 9,
+                    top: 1,
+                    right: 14,
+                    bottom: 15,
+                },
+            ],
+            [20, 16],
+        );
+
+        // Adjacent scissors (horizontally, vertically, and full-cover quadrant tiling).
+        assert_complement_matches_grid(
+            &[
+                RECT {
+                    left: 0,
+                    top: 2,
+                    right: 10,
+                    bottom: 10,
+                },
+                RECT {
+                    left: 10,
+                    top: 2,
+                    right: 20,
+                    bottom: 10,
+                },
+            ],
+            [20, 12],
+        );
+        assert_complement_matches_grid(
+            &[
+                RECT {
+                    left: 3,
+                    top: 0,
+                    right: 17,
+                    bottom: 6,
+                },
+                RECT {
+                    left: 3,
+                    top: 6,
+                    right: 17,
+                    bottom: 12,
+                },
+            ],
+            [20, 12],
+        );
+        let tiled = complement(
+            &[
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 10,
+                    bottom: 6,
+                },
+                RECT {
+                    left: 10,
+                    top: 0,
+                    right: 20,
+                    bottom: 6,
+                },
+                RECT {
+                    left: 0,
+                    top: 6,
+                    right: 10,
+                    bottom: 12,
+                },
+                RECT {
+                    left: 10,
+                    top: 6,
+                    right: 20,
+                    bottom: 12,
+                },
+            ],
+            [20, 12],
+        );
+        assert!(tiled.is_empty());
+
+        // Full-target and oversized full-target scissors leave empty complement.
+        assert!(
+            complement(
+                &[RECT {
+                    left: 0,
+                    top: 0,
+                    right: 20,
+                    bottom: 12
+                }],
+                [20, 12]
+            )
+            .is_empty()
+        );
+        assert!(
+            complement(
+                &[RECT {
+                    left: -5,
+                    top: -3,
+                    right: 25,
+                    bottom: 15
+                }],
+                [20, 12]
+            )
+            .is_empty()
+        );
+
+        // Clipped, out-of-bounds, and degenerate scissors.
+        assert_complement_matches_grid(
+            &[
+                RECT {
+                    left: -4,
+                    top: -2,
+                    right: 8,
+                    bottom: 6,
+                },
+                RECT {
+                    left: 14,
+                    top: 8,
+                    right: 28,
+                    bottom: 20,
+                },
+                RECT {
+                    left: -10,
+                    top: 0,
+                    right: -1,
+                    bottom: 12,
+                },
+                RECT {
+                    left: 20,
+                    top: 0,
+                    right: 30,
+                    bottom: 12,
+                },
+                RECT {
+                    left: 9,
+                    top: 4,
+                    right: 4,
+                    bottom: 10,
+                },
+                RECT {
+                    left: 5,
+                    top: 7,
+                    right: 5,
+                    bottom: 11,
+                },
+            ],
+            [20, 12],
+        );
+        assert!(
+            complement(
+                &[RECT {
+                    left: 0,
+                    top: 0,
+                    right: 16,
+                    bottom: 16
+                }],
+                [0, 16]
+            )
+            .is_empty()
+        );
+        assert!(
+            complement(
+                &[RECT {
+                    left: 0,
+                    top: 0,
+                    right: 16,
+                    bottom: 16
+                }],
+                [16, 0]
+            )
+            .is_empty()
+        );
+
+        // Deterministic property sweep over small 24x16 grids.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_i32 = |lo: i32, hi: i32| -> i32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let span = (hi - lo + 1) as u64;
+            lo + (seed % span) as i32
+        };
+        for _ in 0..120 {
+            let count = next_i32(0, 7) as usize;
+            let scissors: Vec<RECT> = (0..count)
+                .map(|_| RECT {
+                    left: next_i32(-4, 26),
+                    top: next_i32(-4, 18),
+                    right: next_i32(-2, 28),
+                    bottom: next_i32(-2, 20),
+                })
+                .collect();
+            assert_complement_matches_grid(&scissors, [24, 16]);
+        }
+
+        // >256 rectangles cap: 85 diagonal 1x1 holes yield 1 + 3*85 = 256 rects (uncapped),
+        // while 86 holes reach 259 > 256 and return empty.
+        let mut holes = Vec::with_capacity(86);
+        for k in 0..85 {
+            let p = 2 * k + 1;
+            holes.push(RECT {
+                left: p,
+                top: p,
+                right: p + 1,
+                bottom: p + 1,
+            });
+        }
+        let at_cap = complement(&holes, [256, 256]);
+        assert_eq!(at_cap.len(), 256);
+        assert_complement_matches_grid(&holes, [256, 256]);
+
+        holes.push(RECT {
+            left: 171,
+            top: 171,
+            right: 172,
+            bottom: 172,
+        });
+        assert!(complement(&holes, [256, 256]).is_empty());
+        // Cap triggers mid-loop even if a trailing scissor covers the whole target.
+        holes.push(RECT {
+            left: 0,
+            top: 0,
+            right: 256,
+            bottom: 256,
+        });
+        assert!(complement(&holes, [256, 256]).is_empty());
+    }
+
+    #[test]
+    fn hero_scissor_and_take_bars_drain_per_target() {
+        let target_a = 0x1111_0001usize;
+        let target_b = 0x2222_0002usize;
+        hero_scissor(
+            target_a,
+            &[RECT {
+                left: 0,
+                top: 24,
+                right: 1280,
+                bottom: 696,
+            }],
+        );
+        hero_scissor(
+            target_b,
+            &[RECT {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 720,
+            }],
+        );
+
+        assert_eq!(
+            take_bars(target_a, [1280, 720]),
+            vec![
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1280,
+                    bottom: 24
+                },
+                RECT {
+                    left: 0,
+                    top: 696,
+                    right: 1280,
+                    bottom: 720
+                },
+            ]
+        );
+        // Drained on first take_bars.
+        assert!(take_bars(target_a, [1280, 720]).is_empty());
+        assert!(take_bars(target_b, [1280, 720]).is_empty());
+    }
+
+    #[test]
+    fn take_bars_drains_stored_scissors_on_first_call_and_returns_empty_on_second() {
+        let target_a = 0x3333_0001usize;
+        let target_b = 0x3333_0002usize;
+
+        hero_scissor(
+            target_a,
+            &[
+                RECT {
+                    left: -10,
+                    top: 100,
+                    right: 960,
+                    bottom: 980,
+                },
+                RECT {
+                    left: 960,
+                    top: 100,
+                    right: 2000,
+                    bottom: 980,
+                },
+                RECT {
+                    left: 50,
+                    top: 50,
+                    right: 50,
+                    bottom: 100,
+                },
+            ],
+        );
+        hero_scissor(
+            target_b,
+            &[RECT {
+                left: 100,
+                top: 0,
+                right: 1820,
+                bottom: 1080,
+            }],
+        );
+
+        let first = take_bars(target_a, [1920, 1080]);
+        assert_eq!(
+            first,
+            vec![
+                RECT {
+                    left: 960,
+                    top: 0,
+                    right: 1920,
+                    bottom: 100
+                },
+                RECT {
+                    left: 960,
+                    top: 980,
+                    right: 1920,
+                    bottom: 1080
+                },
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 960,
+                    bottom: 100
+                },
+                RECT {
+                    left: 0,
+                    top: 980,
+                    right: 960,
+                    bottom: 1080
+                },
+            ]
+        );
+        assert!(take_bars(target_a, [1920, 1080]).is_empty());
+
+        // Sibling target remains intact until its own first take_bars call, then drains.
+        assert_eq!(
+            take_bars(target_b, [1920, 1080]),
+            vec![
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 1080
+                },
+                RECT {
+                    left: 1820,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080
+                },
+            ]
+        );
+        assert!(take_bars(target_b, [1920, 1080]).is_empty());
+    }
+}
