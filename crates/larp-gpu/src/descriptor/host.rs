@@ -3874,6 +3874,30 @@ pub(crate) fn hdr_scene_source(view: &View) -> Option<(usize, Option<DXGI_FORMAT
     Some((host_addr, format, mapping))
 }
 
+/// Resolves a texture SRV `view` (used for `HDR_INTERFACE_COMPOSITE`'s
+/// `Table s0+8` interface layer) to its underlying `HostTexture` (following
+/// placed/aliased views as a draw does) together with any explicit view format
+/// and component mapping.
+pub(crate) fn hdr_ui_source(
+    view: &View,
+) -> Option<(std::sync::Arc<crate::resource::HostTexture>, Option<DXGI_FORMAT>, Option<u32>)> {
+    let tex_use = texture_use(view)?;
+    let copy = tex_use
+        .side
+        .alias
+        .and_then(|src| crate::resource::host_copy(src as crate::object::This))
+        .or(tex_use.side.copy)?;
+    let effective = tex_use.placed.as_ref().unwrap_or(view);
+    let (format, mapping) = match effective {
+        View::Shader(_, Some(words)) => {
+            let d = srv_desc(words);
+            (Some(d.Format).filter(|f| f.0 != 0), Some(d.Shader4ComponentMapping))
+        }
+        _ => (None, None),
+    };
+    Some((copy, format, mapping))
+}
+
 /// Diagnostics builds: at every use of a
 /// staged view's kept [`TextureUse`], it is compared with the one a use
 /// finds now ([`texture_use`]); differences counted (`drawstat`), the first
