@@ -327,3 +327,10 @@ nothing else stood out as a clean, clearly-AMD-relevant GPU-time win beyond the 
 ### Measurement
 
 See the latest run below this line once added (filled in after staging if Bosie was free).
+
+## 2026-12-07 12:05 — play-next 5fa682b (installed for play)
+- Base: 8cd260e (upstream main + linux-test + v1.2.3-linux.1 + our fixes incl. 9d2396f mip-cache ceiling fix).
+- Added: merge of upstream/main up to f36f370 (11 commits: #2078, #2039 fps line over every second, #2048, #2050, #2074 quad pipeline keys, #2133, #2197 sparse range saturation, #2213 crash metadata guard, #2249, #1675 PIX events, #1442).
+- Not included (staged variants, unmeasured): g2-494a392 (myth VRAM growth/heap pinning port, branch g2-port), g3-6abe575 (myth FSR FG via AMD swap chain, opt-in LARP_FSR_FG_PROXY=1, branch g3-fsrfg-proxy).
+- Measurements: 12-07 A/B (3 interleaved reps, same pan): all builds since 9d2396f within noise of the old hudless-hdr2 build (fps ~28 then ~32 as the scene changed; >50 ms windows 1-7/24). 8cd260e warm run 31.8 fps, 1/24 >50 ms, prepare 5.3 ms. 5fa682b itself not benchmarked (same code plus small fixes); installed for play.
+- Staging: bosie:/mnt/games/larp/staging/play-next-5fa682b/
