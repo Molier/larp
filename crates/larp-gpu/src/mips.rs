@@ -1686,41 +1686,61 @@ impl Store {
         if self.kept.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
+        self.trim_with(
+            crate::frame::current(),
+            crate::host::started(),
+            crate::host::finished(),
+            crate::cardmem::figures,
+            kept_cap(),
+            crate::texheap::bytes,
+        );
+    }
+
+    fn trim_with(
+        &mut self,
+        frame: u64,
+        started: u64,
+        finished: u64,
+        figures: impl FnOnce() -> Option<crate::cardmem::Figures>,
+        cap: Option<u64>,
+        heap_bytes: impl FnOnce() -> Option<[u64; 2]>,
+    ) {
+        if self.kept.is_empty() {
+            return;
+        }
         if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, started);
             return;
         }
         self.looked = Some(frame);
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        self.going.retain(|&(s, at, _)| finished < s || frame < at + GOING_FRAMES);
+        let Some(f) = figures() else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
-            self.trim_to_limit(frame);
+            self.limit = kept_limit(None, cap);
+            self.trim_to_limit(frame, started);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
-        self.trim_to_limit(frame);
+        self.limit = kept_limit(Some(f.target()), cap);
+        self.trim_to_limit(frame, started);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let Some([heaps, taken]) = heap_bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, started) else { break };
             free += bytes;
         }
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, started: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, started).is_none() {
                 break;
             }
         }
@@ -1736,17 +1756,21 @@ impl Store {
     /// the store refilling back to the target right after) there is never
     /// again enough headroom for the driver to place them back in VRAM.
     fn empty(&mut self, frame: u64) {
+        self.empty_at(frame, crate::host::started());
+    }
+
+    fn empty_at(&mut self, frame: u64, started: u64) {
         self.limit = 0;
-        self.trim_to_limit(frame);
+        self.trim_to_limit(frame, started);
     }
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, started: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.going.push_back((started, frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -1795,7 +1819,31 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use std::sync::{Arc, Weak};
+
+    use super::{
+        GOING_FRAMES, Name, Store, Stored, frame_reset, kept_bytes, kept_limit, parse_kept_cap, with_mips,
+    };
+    use crate::cardmem::Figures;
+    use crate::texevents::Hosted;
+
+    fn test_name(index: u32) -> Name {
+        Name { path: 0x5445_5354, index, first: 0 }
+    }
+
+    fn insert_kept(store: &mut Store, name: Name, bytes: u64) -> Weak<Hosted> {
+        let hosted = Hosted::for_test();
+        let weak = Arc::downgrade(&hosted);
+        store.tick += 1;
+        let since = store.tick;
+        store.by_name.insert(
+            name,
+            Stored { hosted, key: [0; 14], users: 0, since, bytes, hashes: None },
+        );
+        store.kept.insert(since, name);
+        store.kept_bytes += bytes;
+        weak
+    }
 
     #[test]
     fn the_mip_ceiling_is_unbounded_without_an_explicit_cap() {
@@ -1824,6 +1872,155 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn empty_releases_kept_entries_and_tracks_in_flight_drops_until_finished() {
+        let mut store = Store::default();
+        let active_name = test_name(0);
+        let active_hosted = Hosted::for_test();
+        let active_weak = Arc::downgrade(&active_hosted);
+        assert!(store.enter(active_name, [0; 14], &active_hosted, None));
+        drop(active_hosted);
+
+        let kept_a = insert_kept(&mut store, test_name(1), 64 << 20);
+        let kept_b = insert_kept(&mut store, test_name(2), 128 << 20);
+        let kept_c = insert_kept(&mut store, test_name(3), 256 << 20);
+        assert_eq!(store.kept.len(), 3);
+        assert_eq!(store.kept_bytes, 448 << 20);
+
+        // Frame reset empties every kept entry while leaving active (shown)
+        // entries intact and tracking the dropped bytes in `going`.
+        let reset_frame = 10;
+        let reset_started = 5;
+        store.empty_at(reset_frame, reset_started);
+
+        assert!(store.kept.is_empty());
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.limit, 0);
+        assert!(kept_a.upgrade().is_none(), "kept entry A must be released");
+        assert!(kept_b.upgrade().is_none(), "kept entry B must be released");
+        assert!(kept_c.upgrade().is_none(), "kept entry C must be released");
+        assert!(active_weak.upgrade().is_some(), "shown entry must remain alive");
+        assert!(store.by_name.contains_key(&active_name));
+        assert_eq!(store.by_name.len(), 1);
+        assert_eq!(
+            store.going.iter().copied().collect::<Vec<_>>(),
+            vec![
+                (reset_started, reset_frame, 64 << 20),
+                (reset_started, reset_frame, 128 << 20),
+                (reset_started, reset_frame, 256 << 20),
+            ]
+        );
+
+        // Re-populate one small kept texture so subsequent trims run their
+        // `going.retain(...)` pass under comfortable card headroom.
+        let ample = Figures { budget: 8 << 30, system: 8 << 30, used: 2 << 30 };
+        let _kept_d = insert_kept(&mut store, test_name(4), 16 << 20);
+
+        // Submission finished, but still inside the GOING_FRAMES linger window:
+        // in-flight drops must remain tracked.
+        store.trim_with(
+            reset_frame + GOING_FRAMES - 1,
+            reset_started + 1,
+            reset_started,
+            || Some(ample),
+            None,
+            || Some([512 << 20, 16 << 20]),
+        );
+        assert_eq!(store.going.len(), 3, "drops stay tracked before GOING_FRAMES elapse");
+
+        // Past GOING_FRAMES, but GPU has not yet finished `reset_started`:
+        // in-flight drops must still remain tracked.
+        store.trim_with(
+            reset_frame + GOING_FRAMES,
+            reset_started + 2,
+            reset_started - 1,
+            || Some(ample),
+            None,
+            || Some([512 << 20, 16 << 20]),
+        );
+        assert_eq!(store.going.len(), 3, "drops stay tracked while host::finished() < started");
+
+        // Both GOING_FRAMES elapsed and host::finished() >= reset_started:
+        // in-flight drops can now retire.
+        store.trim_with(
+            reset_frame + GOING_FRAMES + 1,
+            reset_started + 3,
+            reset_started,
+            || Some(ample),
+            None,
+            || Some([512 << 20, 16 << 20]),
+        );
+        assert!(store.going.is_empty(), "drops retire once finished >= started and GOING_FRAMES elapsed");
+        assert_eq!(store.kept_bytes, 16 << 20, "new kept entry stays under ample budget");
+    }
+
+    #[test]
+    fn frame_reset_empties_global_store_and_tracks_going() {
+        let name = Name { path: 0x4652_4553, index: 7, first: 0 };
+        let bytes = 32 << 20;
+        let weak = with_mips(|m| insert_kept(&mut m.store, name, bytes));
+        assert!(kept_bytes() >= bytes);
+
+        frame_reset();
+
+        assert!(weak.upgrade().is_none(), "frame_reset must release kept entry");
+        with_mips(|m| {
+            assert!(m.store.kept.is_empty());
+            assert_eq!(m.store.kept_bytes, 0);
+            assert!(!m.store.by_name.contains_key(&name));
+            let pos = m.store.going.iter().position(|&(_, _, b)| b == bytes);
+            assert!(pos.is_some(), "frame_reset drop must be tracked in going");
+            if let Some(i) = pos {
+                m.store.going.remove(i);
+            }
+        });
+    }
+
+    #[test]
+    fn trim_evicts_oldest_kept_under_budget_pressure_without_ceiling() {
+        let mut store = Store::default();
+        let a = insert_kept(&mut store, test_name(10), 256 << 20);
+        let b = insert_kept(&mut store, test_name(11), 256 << 20);
+        let c = insert_kept(&mut store, test_name(12), 256 << 20);
+
+        // 8 GiB budget -> target = 7680 MiB, reserve = 512 MiB.
+        let budget = 8 << 30;
+        let ample = Figures { budget, system: budget, used: 4 << 30 };
+
+        // Under ample budget with no explicit cap (None -> u64::MAX), nothing
+        // is evicted even though kept_bytes (768 MiB) exceeds the old 512 MiB cap.
+        store.trim_with(1, 1, 1, || Some(ample), None, || Some([1024 << 20, 768 << 20]));
+        assert_eq!(store.limit, u64::MAX);
+        assert_eq!(store.kept.len(), 3);
+        assert_eq!(store.kept_bytes, 768 << 20);
+
+        // Under budget pressure: used = 7580 MiB -> asked = 7580 + 512 - 7680 = 412 MiB.
+        // Heap has 100 MiB free, so trim must evict oldest entries (A, then B)
+        // until free + dropped (100 + 256 + 256 = 612 MiB) >= 412 MiB, keeping C.
+        let tight = Figures { budget, system: budget, used: 7580 << 20 };
+        store.trim_with(2, 2, 1, || Some(tight), None, || Some([1024 << 20, 924 << 20]));
+        assert_eq!(store.limit, u64::MAX, "eviction works without any byte ceiling");
+        assert!(a.upgrade().is_none(), "oldest kept entry A must be evicted");
+        assert!(b.upgrade().is_none(), "second-oldest kept entry B must be evicted");
+        assert!(c.upgrade().is_some(), "newest kept entry C must remain kept");
+        assert_eq!(store.kept.len(), 1);
+        assert_eq!(store.kept_bytes, 256 << 20);
+        assert_eq!(store.going.len(), 2);
+
+        // While A and B are still in-flight (finished < started = 2), their
+        // 512 MiB count toward `free`, so C is not over-evicted on the next frame.
+        store.trim_with(3, 3, 1, || Some(tight), None, || Some([1024 << 20, 924 << 20]));
+        assert!(c.upgrade().is_some(), "in-flight drops count as free until retired");
+        assert_eq!(store.kept.len(), 1);
+
+        // Once A and B retire (GOING_FRAMES elapsed and finished >= 2), if heap
+        // free space is still below `asked`, C is evicted as well.
+        store.trim_with(2 + GOING_FRAMES, 4, 2, || Some(tight), None, || Some([1024 << 20, 924 << 20]));
+        assert!(c.upgrade().is_none(), "C evicts once earlier drops retire and pressure persists");
+        assert!(store.kept.is_empty());
+        assert_eq!(store.kept_bytes, 0);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
