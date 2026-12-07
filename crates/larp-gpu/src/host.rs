@@ -9839,24 +9839,23 @@ impl Host {
         Ok(())
     }
 
-    /// Waits for `present_sync_fence` to reach `value` (bounded to 2 s).
-    /// Returns `true` only when the GPU has actually reached `value` (`false`
-    /// on timeout or `u64::MAX` device removal).
-    fn wait_present_sync_fence(&self, value: u64) -> bool {
+    /// Waits for `present_sync_fence` to reach `value` (bounded to 2 s),
+    /// distinguishing confirmed completion from `u64::MAX` device removal and
+    /// an inconclusive timeout.
+    fn wait_present_sync_fence(&self, value: u64) -> PresentFenceWait {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             // SAFETY: reading fence completion value.
             let done = unsafe { self.present_sync_fence.GetCompletedValue() };
-            if done == u64::MAX {
-                tracing::warn!(value, "present queue: fence reported device removed (u64::MAX)");
-                return false;
-            }
-            if done >= value {
-                return true;
+            if let Some(outcome) = classify_present_fence_poll(done, value) {
+                if outcome == PresentFenceWait::DeviceRemoved {
+                    tracing::warn!(value, "present queue: fence reported device removed (u64::MAX)");
+                }
+                return outcome;
             }
             if std::time::Instant::now() >= until {
                 tracing::warn!(value, completed = done, "present queue: timed out waiting for fence");
-                return false;
+                return PresentFenceWait::TimedOut;
             }
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
@@ -9873,7 +9872,7 @@ impl Host {
             tracing::warn!(error = %e, value, "present queue: Signal failed while draining");
             return false;
         }
-        self.wait_present_sync_fence(value)
+        matches!(self.wait_present_sync_fence(value), PresentFenceWait::Reached)
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -13408,6 +13407,75 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+/// Outcome of polling `Host::present_sync_fence` for a target fence value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentFenceWait {
+    /// `GetCompletedValue() >= target` (and not `u64::MAX`).
+    Reached,
+    /// `GetCompletedValue() == u64::MAX` (D3D12 device removed).
+    DeviceRemoved,
+    /// Bounded wait expired while `GetCompletedValue() < target`; `present_queue`
+    /// may still be executing work referencing submitted resources.
+    TimedOut,
+}
+
+fn classify_present_fence_poll(completed: u64, target: u64) -> Option<PresentFenceWait> {
+    if completed == u64::MAX {
+        Some(PresentFenceWait::DeviceRemoved)
+    } else if completed >= target {
+        Some(PresentFenceWait::Reached)
+    } else {
+        None
+    }
+}
+
+/// Resources referenced by non-FG command lists submitted to `Host::present_queue`.
+///
+/// Entries tagged with `Some(v)` are released once `present_sync_fence` reaches
+/// `v` (or reports `u64::MAX` device removal). Entries tagged with `None` (when
+/// the post-submit `pq.Signal` failed, leaving no bounding fence value) stay
+/// retained until device removal (`u64::MAX`) or a confirmed
+/// `drain_present_queue()` completes on the FIFO queue.
+struct PresentRetiring<T> {
+    items: Vec<(Option<u64>, T)>,
+}
+
+impl<T> Default for PresentRetiring<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
+}
+
+impl<T> PresentRetiring<T> {
+    fn retain(&mut self, fence_value: Option<u64>, item: T) {
+        self.items.push((fence_value, item));
+    }
+
+    fn retain_many(&mut self, fence_value: Option<u64>, items: impl IntoIterator<Item = T>) {
+        self.items.extend(items.into_iter().map(|item| (fence_value, item)));
+    }
+
+    fn reclaim(&mut self, completed: u64) {
+        if completed == u64::MAX {
+            self.items.clear();
+            return;
+        }
+        self.items.retain(|(v, _)| match v {
+            Some(target) => *target > completed,
+            None => true,
+        });
+    }
+
+    fn clear_after_drain(&mut self) {
+        self.items.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     /// True when `swap_chain` was created on `Host::present_queue` (not Streamline
@@ -13421,6 +13489,9 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Resources referenced by non-FG command lists submitted on `present_queue`,
+    /// retired against `present_sync_fence` rather than `queues[GRAPHICS]`.
+    present_retiring: PresentRetiring<ID3D12Resource>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -14494,6 +14565,12 @@ impl Host {
                 );
                 return None;
             }
+            p.present_retiring.clear_after_drain();
+            for (_, flown) in &mut p.ahead {
+                if *flown == u64::MAX {
+                    *flown = 0;
+                }
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -14540,13 +14617,19 @@ impl Host {
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
-            let mut air = 0;
-            let slot = if p.uses_present_queue && !read_now {
+            let pq_finished = if p.uses_present_queue {
                 let finished = self.present_sync_fence.GetCompletedValue();
+                p.present_retiring.reclaim(finished);
                 if finished == u64::MAX {
                     tracing::warn!(frame, "present queue: fence reported device removed before non-FG present");
                     return None;
                 }
+                Some(finished)
+            } else {
+                None
+            };
+            let mut air = 0;
+            let slot = if let Some(finished) = pq_finished.filter(|_| !read_now) {
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -14554,7 +14637,7 @@ impl Host {
                     p.ahead.push((list, 0));
                     Some(p.ahead.len() - 1)
                 })
-            } else if late() && !read_now {
+            } else if !p.uses_present_queue && late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -14640,7 +14723,9 @@ impl Host {
                 // queue that owns `swap_chain` — D3D12 forbids touching a swap
                 // chain's backbuffer on another queue, 0x887A002B). Every sync
                 // HRESULT is checked; any failure aborts before `Present` so
-                // neither queue can race the other.
+                // neither queue can race the other, and any resource referenced
+                // by an already-submitted list stays retained until
+                // `present_sync_fence` confirms completion or device removal.
                 let v1 = self.present_sync_sent.fetch_add(1, Ordering::AcqRel) + 1;
                 let handoff_in: windows::core::Result<ID3D12CommandList> = (|| {
                     self.queues[crate::queues::GRAPHICS].Signal(&self.present_sync_fence, v1)?;
@@ -14655,9 +14740,8 @@ impl Host {
                             frame,
                             "present queue: non-FG GRAPHICS->present sync failed; skipping present"
                         );
-                        if let Some(panel) = overlay {
-                            retire(panel);
-                        }
+                        // `cmd` was never submitted to `present_queue`, so `overlay`,
+                        // `capture`, and `probe` were never referenced on GPU.
                         return None;
                     }
                 };
@@ -14665,35 +14749,113 @@ impl Host {
                 let v2 = self.present_sync_sent.fetch_add(1, Ordering::AcqRel) + 1;
                 if let Err(e) = pq.Signal(&self.present_sync_fence, v2) {
                     tracing::warn!(error = %e, frame, "present queue: post-copy Signal failed; skipping present");
-                    if let Some(panel) = overlay {
-                        retire(panel);
+                    let completed = self.present_sync_fence.GetCompletedValue();
+                    if completed == u64::MAX {
+                        p.present_retiring.reclaim(u64::MAX);
+                    } else {
+                        // `cmd` was already submitted on `present_queue` without a
+                        // bounding fence value: retain referenced resources until
+                        // device removal (`u64::MAX`) or a confirmed queue drain.
+                        if let Some(panel) = overlay {
+                            p.present_retiring.retain_many(None, panel);
+                        }
+                        if let Some((buffer, _)) = capture {
+                            p.present_retiring.retain(None, buffer);
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(buffer) = probe {
+                            p.present_retiring.retain(None, buffer);
+                        }
+                        if let Some(i) = slot {
+                            p.ahead[i].1 = u64::MAX;
+                        } else if let Ok(fresh) = self.new_list() {
+                            fresh.close();
+                            let in_flight = std::mem::replace(&mut p.copy, fresh);
+                            p.ahead.push((in_flight, u64::MAX));
+                        }
                     }
                     return None;
                 }
                 if let Some(i) = slot {
                     p.ahead[i].1 = v2;
                 }
+                let mut v2_reached = false;
                 if let Err(e) = self.queues[crate::queues::GRAPHICS].Wait(&self.present_sync_fence, v2) {
                     tracing::warn!(
                         error = %e,
                         frame,
                         "present queue: GRAPHICS Wait(v2) failed; falling back to CPU fence wait"
                     );
-                    if !self.wait_present_sync_fence(v2) {
-                        if let Some(panel) = overlay {
-                            retire(panel);
+                    match self.wait_present_sync_fence(v2) {
+                        PresentFenceWait::Reached => {
+                            v2_reached = true;
                         }
-                        return None;
+                        PresentFenceWait::DeviceRemoved => {
+                            p.present_retiring.reclaim(u64::MAX);
+                            return None;
+                        }
+                        PresentFenceWait::TimedOut => {
+                            // `present_queue` may still be using `overlay`, `capture`,
+                            // `probe`, and `copy`: retain them against `v2`.
+                            if let Some(panel) = overlay {
+                                p.present_retiring.retain_many(Some(v2), panel);
+                            }
+                            if let Some((buffer, _)) = capture {
+                                p.present_retiring.retain(Some(v2), buffer);
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            if let Some(buffer) = probe {
+                                p.present_retiring.retain(Some(v2), buffer);
+                            }
+                            if slot.is_none()
+                                && let Ok(fresh) = self.new_list()
+                            {
+                                fresh.close();
+                                let in_flight = std::mem::replace(&mut p.copy, fresh);
+                                p.ahead.push((in_flight, v2));
+                            }
+                            return None;
+                        }
                     }
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::passrec::rows_sent(rows, 0);
-                if let Some(panel) = overlay {
-                    retire(panel);
+                if slot.is_none() && !v2_reached {
+                    match self.wait_present_sync_fence(v2) {
+                        PresentFenceWait::Reached => {
+                            v2_reached = true;
+                        }
+                        PresentFenceWait::DeviceRemoved => {
+                            p.present_retiring.reclaim(u64::MAX);
+                            return None;
+                        }
+                        PresentFenceWait::TimedOut => {
+                            tracing::warn!(frame, "present queue: readback sync timed out; skipping present");
+                            if let Some(panel) = overlay {
+                                p.present_retiring.retain_many(Some(v2), panel);
+                            }
+                            if let Some((buffer, _)) = capture {
+                                p.present_retiring.retain(Some(v2), buffer);
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            if let Some(buffer) = probe {
+                                p.present_retiring.retain(Some(v2), buffer);
+                            }
+                            if let Ok(fresh) = self.new_list() {
+                                fresh.close();
+                                let in_flight = std::mem::replace(&mut p.copy, fresh);
+                                p.ahead.push((in_flight, v2));
+                            }
+                            return None;
+                        }
+                    }
                 }
-                if slot.is_none() && !self.wait_present_sync_fence(v2) {
-                    tracing::warn!(frame, "present queue: readback sync did not complete; skipping present");
-                    return None;
+                if let Some(panel) = overlay
+                    && !v2_reached
+                {
+                    // Keep overlay upload buffers alive against `present_sync_fence`
+                    // (not `Host::retire`, which tracks `queues[GRAPHICS]`).
+                    p.present_retiring.retain_many(Some(v2), panel);
                 }
                 if let Some((buffer, footprint)) = capture {
                     crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -14902,6 +15064,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                present_retiring: PresentRetiring::default(),
                 hwnd,
                 meter: Meter::new(),
             })
@@ -16317,5 +16480,52 @@ mod initialized_host_tests {
         assert!(cell.get().is_none());
         cell.set(Some(7)).expect("set test host");
         assert_eq!(initialized(&cell), Some(&7));
+    }
+}
+
+#[cfg(test)]
+mod present_queue_sync_tests {
+    use super::{PresentFenceWait, PresentRetiring, classify_present_fence_poll};
+
+    #[test]
+    fn classify_present_fence_distinguishes_reached_removed_and_pending() {
+        assert_eq!(classify_present_fence_poll(0, 1), None);
+        assert_eq!(classify_present_fence_poll(4, 5), None);
+        assert_eq!(classify_present_fence_poll(5, 5), Some(PresentFenceWait::Reached));
+        assert_eq!(classify_present_fence_poll(9, 5), Some(PresentFenceWait::Reached));
+        assert_eq!(classify_present_fence_poll(u64::MAX, 5), Some(PresentFenceWait::DeviceRemoved));
+        assert_eq!(classify_present_fence_poll(u64::MAX, u64::MAX), Some(PresentFenceWait::DeviceRemoved));
+    }
+
+    #[test]
+    fn present_retiring_keeps_timed_out_and_unsignalled_items_until_confirmed() {
+        let mut retiring = PresentRetiring::<&'static str>::default();
+        retiring.retain_many(Some(10), ["overlay-a", "overlay-b"]);
+        retiring.retain(None, "unsignalled-overlay");
+
+        // Still before fence 10 (e.g. after a TimedOut wait): nothing may drop.
+        retiring.reclaim(9);
+        assert_eq!(retiring.len(), 3);
+
+        // Once fence 10 is confirmed reached, fenced items drop while the
+        // unsignalled (`None`) item remains retained.
+        retiring.reclaim(10);
+        assert_eq!(retiring.len(), 1);
+        retiring.reclaim(1_000);
+        assert_eq!(retiring.len(), 1);
+
+        // A confirmed FIFO drain releases even unsignalled entries.
+        retiring.clear_after_drain();
+        assert_eq!(retiring.len(), 0);
+    }
+
+    #[test]
+    fn present_retiring_releases_all_entries_on_device_removed() {
+        let mut retiring = PresentRetiring::<u32>::default();
+        retiring.retain(Some(42), 1);
+        retiring.retain(None, 2);
+
+        retiring.reclaim(u64::MAX);
+        assert_eq!(retiring.len(), 0);
     }
 }
