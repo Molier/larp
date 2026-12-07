@@ -2680,6 +2680,13 @@ pub(crate) struct HostList {
     barrier_marks: Mutex<crate::barriers::Marks>,
 }
 
+impl Drop for HostList {
+    fn drop(&mut self) {
+        crate::hudless::cancel_hudless(self.take_hudless());
+        crate::hudless::cancel_hdr_scene(self.take_hdr_scene());
+    }
+}
+
 /// An allocator and a closed list of their own (the card copies' lists,
 /// [`Host::own_pair`]).
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
@@ -10996,8 +11003,8 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
-        self.hdr_scene.store(0, Ordering::Relaxed);
+        crate::hudless::cancel_hudless(self.take_hudless());
+        crate::hudless::cancel_hdr_scene(self.take_hdr_scene());
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
