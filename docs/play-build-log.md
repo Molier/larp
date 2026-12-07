@@ -339,3 +339,7 @@ See the latest run below this line once added (filled in after staging if Bosie 
 - Base: 5fa682b. Added: open upstream PR #1232 (janvitos, fix/fg-present-queue, 1ab6e5b..1235570): frame generation presents on a queue of its own and times shown frames from when the card made them (fixes #173 "2x on counters, looks like base rate"; #1593 RX 9060 XT FSR FG camera skips points at it). Off switch: LARP_PRESENT_QUEUE=0.
 - Why: Oscar reports stutter / out-of-order-looking frames with FSR FG only, on 5fa682b; FG off is smooth.
 - Not benchmarked; build + merge only. Staging: bosie:/mnt/games/larp/staging/play-next-58c4400/
+
+## 2026-12-07 13:3x — play-next 5bc771e (installed for play)
+- Base: 58c4400 (PR #1232 present queue). Added b1cd097: empty the kept-mips cache at the title's frame reset (mips::frame_reset from dlss::resetting), so a renderer rebuild (upscaler mode / motion blur change) has headroom. Fixes the 12-07 overshoot (16.4–17.5 GB of a 16.3 GB budget at each rebuild, then stuck at 14 fps, 100% busy). Notes: ~/.hermes/cache/scratch/larp-reset-vram/NOTES.md.
+- Not benchmarked. Staging: bosie:/mnt/games/larp/staging/play-next-5bc771e/
