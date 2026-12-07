@@ -942,6 +942,10 @@ mod tests {
             assert_eq!(hits.len(), PROBE_GROUPS as usize);
             assert_eq!(hits.iter().position(|&value| value != PROBE_VALUE), None, "each logical group must execute exactly once");
             readback.Unmap(0, None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod clamp_shader_tests {
     use windows::Win32::Foundation::CloseHandle;
