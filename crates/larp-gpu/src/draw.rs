@@ -6325,7 +6325,7 @@ impl State {
                 };
                 let handle = table.checked_add(crate::hudless::HDR_UI_TABLE_INDEX as u64 * 32)?;
                 let view = crate::descriptor::view(handle)?;
-                crate::descriptor::host::hdr_ui_source(&view)
+                crate::descriptor::host::hdr_texture_source(&view)
             })
             .flatten();
         crate::hudless::before_target_draw(list, target as This, p, triangle, &self.scissors, ui_source);
@@ -6334,9 +6334,10 @@ impl State {
     /// Right after an HDR10 display-output draw (`crate::hudless::HDR_DISPLAY_OUTPUT`)
     /// into a presented `R10G10B10A2_UNORM` target: replays the draw once into a
     /// dedicated `ALLOW_RENDER_TARGET` HUDless texture, swapping only `t257`
-    /// (slot 0, entry 2) to the clean linear HDR snapshot captured before the UI blit.
+    /// (slot 0, entry 2) to the persistent clean linear HDR snapshot populated by
+    /// `HDR_INTERFACE_COMPOSITE` before this list executes on `queues[GRAPHICS]`.
     fn after_shown_target(&mut self, list: &HostList, count: u32, instances: u32, from: u32, first_instance: u32) {
-        if self.depth != 0 || self.heaps[0] == 0 {
+        if self.depth != 0 {
             return;
         }
         let &[target] = self.targets.as_slice() else { return };
@@ -6344,37 +6345,88 @@ impl State {
         if p.hudless != crate::hudless::PipelineKind::HdrDisplayOutput {
             return;
         }
+        let skip = || crate::hudless::note_hdr_replay_skip();
+        if self.heaps[0] == 0 {
+            skip();
+            return;
+        }
         let slot = crate::hudless::HDR_SCENE_TABLE_SLOT;
-        let Some(&Root::Table(table)) = self.roots_ref(false).get(usize::from(slot)) else { return };
-        let Some(handle) = table.checked_add(crate::hudless::HDR_SCENE_TABLE_INDEX as u64 * 32) else { return };
-        let Some(view) = crate::descriptor::view(handle) else { return };
-        let Some((src_addr, srv_format, srv_mapping)) = crate::descriptor::host::hdr_scene_source(&view) else { return };
-        let Some(host) = crate::host::host() else { return };
-        let Some(ps_stage) = p.stages.iter().find(|s| s.shader.stage == "pixel") else { return };
+        let Some(&Root::Table(table)) = self.roots_ref(false).get(usize::from(slot)) else {
+            skip();
+            return;
+        };
+        let Some(handle) = table.checked_add(crate::hudless::HDR_SCENE_TABLE_INDEX as u64 * 32) else {
+            skip();
+            return;
+        };
+        let Some(view) = crate::descriptor::view(handle) else {
+            skip();
+            return;
+        };
+        let Some((src_host, srv_format, srv_mapping)) = crate::descriptor::host::hdr_texture_source(&view) else {
+            skip();
+            return;
+        };
+        let src_addr = src_host.texture.as_raw() as usize;
+        // SAFETY: a live host texture.
+        let src_desc = unsafe { src_host.texture.GetDesc() };
+        let Some(host) = crate::host::host() else {
+            skip();
+            return;
+        };
+        let Some(ps_stage) = p.stages.iter().find(|s| s.shader.stage == "pixel") else {
+            skip();
+            return;
+        };
         let Some(tables_param) = ps_stage
             .root_srvs
             .iter()
             .find(|&&(s, _)| s == larp_shader::emit::SLOT_TABLES)
             .map(|&(_, param)| param)
-        else { return };
-        let Some((ud_param, ud_dwords)) = ps_stage.user_data else { return };
+        else {
+            skip();
+            return;
+        };
+        let Some((ud_param, ud_dwords)) = ps_stage.user_data else {
+            skip();
+            return;
+        };
         let Some(ud_entry) = ps_stage.translated().host.user_data.iter().find(|u| u.root == RootType::Table && u.slot == slot)
-        else { return };
-        let Some(ud_base) = self.sent.current_constants(false, ud_param) else { return };
+        else {
+            skip();
+            return;
+        };
+        let Some(ud_base) = self.sent.current_constants(false, ud_param) else {
+            skip();
+            return;
+        };
         if ud_base.len() != ud_dwords as usize || ud_entry.index as usize >= ud_base.len() {
+            skip();
             return;
         }
         let mut ud_values = ud_base.to_vec();
         let heap = crate::descriptor::heap(self.heaps[0] as This);
-        let Some(host_heap) = heap.host() else { return };
+        let Some(host_heap) = heap.host() else {
+            skip();
+            return;
+        };
         let heap_key = std::ptr::from_ref(heap) as usize;
         let at = match self.table_slots[0].get(usize::from(slot)).filter(|s| s.table == table).map(|s| s.described) {
             Some(Described::Transient(_)) => At::Slot(slot),
             Some(Described::Persistent(i)) => At::Persistent(i),
-            _ => return,
+            _ => {
+                skip();
+                return;
+            }
         };
-        let Some(table_plan) = ps_stage.plan.tables.iter().find(|tp| tp.slot == slot) else { return };
-        let Some(replay) = crate::hudless::begin_hdr_replay(list, target as This, src_addr) else { return };
+        let Some(table_plan) = ps_stage.plan.tables.iter().find(|tp| tp.slot == slot) else {
+            skip();
+            return;
+        };
+        let Some(replay) = crate::hudless::begin_hdr_replay(list, target as This, src_addr, &src_desc) else {
+            skip();
+            return;
+        };
         let (base_words, viewed): (Vec<u32>, Vec<(u32, ResourceType)>) = {
             let built = self.built_ref(false, at);
             let viewed = built
@@ -6393,18 +6445,30 @@ impl State {
                 .collect();
             (built.words.clone(), viewed)
         };
-        let Some(srv_slot) = self.single(heap_key, host_heap) else { return };
+        let Some(srv_slot) = self.single(heap_key, host_heap) else {
+            skip();
+            return;
+        };
         host_heap.texture2d_srv_at(srv_slot, &replay.scene, srv_format, srv_mapping);
         let mut patched_words =
             crate::hudless::patch_hdr_table_words(&base_words, table_plan.named.len(), host_heap.title_null(), srv_slot);
         for (k, kind) in viewed {
-            let Some(word) = self.view_entry(list, host_heap, heap_key, table + u64::from(k) * 32, kind) else { return };
+            let Some(word) = self.view_entry(list, host_heap, heap_key, table + u64::from(k) * 32, kind) else {
+                skip();
+                return;
+            };
             if let Some(w) = patched_words.get_mut(k as usize) {
                 *w = word;
             }
         }
-        let Some((chunk, offset)) = self.put(list, heap_key, host_heap, &patched_words) else { return };
-        let Some(&tables_view) = self.list_views.get(&(heap_key, chunk)) else { return };
+        let Some((chunk, offset)) = self.put(list, heap_key, host_heap, &patched_words) else {
+            skip();
+            return;
+        };
+        let Some(&tables_view) = self.list_views.get(&(heap_key, chunk)) else {
+            skip();
+            return;
+        };
         ud_values[ud_entry.index as usize] = (offset * 8) as u32;
         crate::cardzones::own(list, crate::hudless::CARD_COPY);
         // SAFETY: an open list with `HDR_DISPLAY_OUTPUT`'s PSO, root signature, heaps,
@@ -6428,7 +6492,8 @@ impl State {
             list.list.ResourceBarrier(&[to_rest]);
         }
         self.targets_viewed(list);
-        list.keep(&replay.output);
+        list.keep(&*replay.output);
+        list.hold(Box::new(replay.output.clone()));
         list.keep(&replay.scene);
         crate::hudless::finish_hdr_replay(list, replay, p);
     }
