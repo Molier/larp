@@ -10118,22 +10118,6 @@ impl Host {
         Ok(())
     }
 
-    /// The graphics queue (frame generation's lists when they cannot run
-    /// on `crate::present_queue`'s: what its presents wait for).
-    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
-        &self.queues[crate::queues::GRAPHICS]
-    }
-
-    /// The graphics queue's next work waits until `fence` has reached
-    /// `value` (frame generation's lists on the present queue,
-    /// `crate::present_queue`, that read what it is about to write).
-    pub(crate) fn graphics_waits_for(&self, fence: &ID3D12Fence, value: u64) {
-        // SAFETY: our queue and the caller's fence.
-        unsafe {
-            let _ = self.queues[crate::queues::GRAPHICS].Wait(fence, value);
-        }
-    }
-
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -14970,9 +14954,6 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
-            if let Some(own) = crate::present_queue::get() {
-                own.idle();
-            }
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -15034,18 +15015,9 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(buffer) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
-            // With the swap chain on a queue of its own: the copy into its
-            // buffer waits until that buffer is free (`crate::present_queue`).
-            // Only that queue may write the buffer: the picture is drawn
-            // into a texture of its own and copied there at the present.
-            let staged = crate::present_queue::get().and_then(|own| {
-                own.before_copy(&self.queues[crate::queues::GRAPHICS]);
-                own.staging(&self.device, &buffer)
-            });
-            let back = staged.clone().unwrap_or_else(|| buffer.clone());
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -15162,20 +15134,7 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                let own = crate::present_queue::get();
-                if let Some(own) = own {
-                    let graphics = &self.queues[crate::queues::GRAPHICS];
-                    match &staged {
-                        Some(staging) => {
-                            own.copy_to_back(&self.device, graphics, &buffer, staging);
-                        }
-                        None => own.behind(graphics),
-                    }
-                }
                 presented(p.swap_chain.Present(0, present_flags()));
-                if let Some(own) = own {
-                    own.presented();
-                }
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -15277,12 +15236,9 @@ impl Host {
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                // On a queue of its own if it can be (`crate::present_queue`).
-                None => {
-                    let queue = crate::present_queue::make(&self.device)
-                        .map_or(&self.queues[crate::queues::GRAPHICS], |own| own.queue());
-                    factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
-                }
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
             };
             let hdr10 = crate::hdr::active() && crate::hdr::prepare(&swap_chain);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
