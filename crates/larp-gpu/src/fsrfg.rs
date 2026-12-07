@@ -40,7 +40,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -57,7 +59,143 @@ const NO_SWAP_CHAIN: u32 = 1 << 3;
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
-const HEADERS_VERSION: u32 = (4 << 22) | 2;
+const HEADERS_VERSION: u32 = make_version(4, 0, 2);
+
+/// `FFX_FRAMEGENERATION_MAKE_VERSION`.
+const fn make_version(major: u32, minor: u32, patch: u32) -> u32 {
+    (major << 22) | (minor << 12) | patch
+}
+
+/// The version to name in `ffxCreateContextDescFrameGenerationVersion`
+/// ([`negotiate`] of the versions the runtime offers), or why there is none.
+///
+/// A provider refuses a context that names a version it does not offer, with
+/// `FFX_API_RETURN_ERROR_PARAMETER`: under Proton, GE-Proton's FSR 4 driver
+/// shim (`amdxcffx64`) offers frame generation 4.0.1 while these headers are
+/// 4.0.2, and every context was refused. 4.0.2 changed no description used
+/// here (SDK 2.4.0: "refactoring and stability improvements"), so naming an
+/// older offered version is safe. DittoSR answers no version query and keeps
+/// our headers' version.
+fn header_version(library: ffx::Library) -> Result<u32, String> {
+    if library != ffx::Library::Amd {
+        return Ok(HEADERS_VERSION);
+    }
+    let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
+    negotiate(offered.iter().map(|(_, name)| name.as_str()))
+}
+
+/// Of the runtime's offered versions (named like `4.0.1 *`; in any order),
+/// the newest not newer than our headers: never a version it does not offer.
+///
+/// - The query answered nothing usable (no version, or none parses): our
+///   headers' version, for providers that do not implement the query.
+/// - It offers versions, none of them ours or older: no version can be named
+///   that it supports, so there is no context (frame generation stays off,
+///   the caller says why). Names that do not parse are left out when others
+///   do: naming a version for them would be a guess.
+fn negotiate<'a>(offered: impl IntoIterator<Item = &'a str>) -> Result<u32, String> {
+    let parsed: Vec<u32> = offered.into_iter().filter_map(parse_version).collect();
+    if parsed.is_empty() {
+        return Ok(HEADERS_VERSION);
+    }
+    parsed.iter().copied().filter(|&v| v <= HEADERS_VERSION).max().ok_or_else(|| {
+        let list: Vec<String> = parsed.iter().map(|&v| version_name(v)).collect();
+        format!(
+            "the runtime offers frame generation {} only, all newer than our headers' {}; no version it supports can be named",
+            list.join(", "),
+            version_name(HEADERS_VERSION)
+        )
+    })
+}
+
+/// `major.minor.patch` of a [`make_version`] value.
+fn version_name(v: u32) -> String {
+    format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3ff, v & 0xfff)
+}
+
+/// `"4.0.1 *"` (or `"4.0.1"`) as [`make_version`] packs it: exactly three
+/// numbers. `None` for anything else (`"4.0"`, `"4.0.1-rc"`, `"4.0.1*"`,
+/// `"4.0.1.7"`), so no name is read as a version the runtime does not mean.
+fn parse_version(name: &str) -> Option<u32> {
+    let mut parts = name.split_whitespace().next()?.split('.').map(|p| p.parse::<u32>().ok());
+    let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next()??);
+    if parts.next().is_some() {
+        return None;
+    }
+    (major < 1024 && minor < 1024 && patch < 4096).then(|| make_version(major, minor, patch))
+}
+
+#[test]
+fn versions_are_named_as_the_runtime_names_them() {
+    assert_eq!(HEADERS_VERSION, (4 << 22) | 2);
+    assert_eq!(parse_version("4.0.1 *"), Some(make_version(4, 0, 1)));
+    assert_eq!(parse_version("3.1.6"), Some(make_version(3, 1, 6)));
+    assert_eq!(parse_version("?"), None);
+    for odd in ["4.0", "4", "4.0.2-rc", "4.0.1-beta *", "4.0.1*", "4.0.x", "4.0.1.7", ""] {
+        assert_eq!(parse_version(odd), None, "{odd:?}");
+    }
+    assert!(parse_version("4.0.1 *").unwrap() < HEADERS_VERSION);
+}
+
+#[test]
+fn the_newest_offered_version_not_newer_than_our_headers_is_named() {
+    let v = make_version;
+    // GE-Proton's FSR 4 driver shim: 4.0.1 only.
+    assert_eq!(negotiate(["4.0.1 *"]), Ok(v(4, 0, 1)));
+    // Our headers' version offered, alone or among newer ones.
+    assert_eq!(negotiate(["4.0.2 *", "4.0.1"]), Ok(HEADERS_VERSION));
+    assert_eq!(negotiate(["5.0.0 *", "4.0.2", "4.0.1"]), Ok(HEADERS_VERSION));
+    // In any order: the newest offered that is not newer than ours.
+    assert_eq!(negotiate(["4.0.1", "4.0.2"]), Ok(HEADERS_VERSION));
+    assert_eq!(negotiate(["4.0.1", "5.0.0", "4.0.0"]), Ok(v(4, 0, 1)));
+    // Newer versions offered, ours not: the newest older one offered.
+    assert_eq!(negotiate(["5.0.0 *", "4.0.1"]), Ok(v(4, 0, 1)));
+    assert_eq!(negotiate(["5.0.0 *", "?", "3.1.6"]), Ok(v(3, 1, 6)));
+    // The query answered nothing usable: our headers' version.
+    assert_eq!(negotiate([] as [&str; 0]), Ok(HEADERS_VERSION));
+    assert_eq!(negotiate(["?", ""]), Ok(HEADERS_VERSION));
+}
+
+#[test]
+fn a_runtime_offering_only_newer_versions_gets_no_unoffered_version() {
+    for offered in [&["5.0.0 *"][..], &["5.1.0 *", "5.0.0"], &["4.0.3 *", "?"]] {
+        let named = negotiate(offered.iter().copied());
+        assert!(named.is_err(), "{offered:?} named {named:?}, which it does not offer");
+        let why = named.unwrap_err();
+        assert!(why.contains(offered[0].split_whitespace().next().unwrap()) && why.contains("4.0.2"), "{why}");
+    }
+}
+
+#[test]
+fn a_named_version_is_always_one_the_runtime_offers() {
+    let cases: &[&[&str]] = &[
+        &["4.0.1 *"],
+        &["4.0.2 *", "4.0.1"],
+        &["5.0.0 *", "4.0.2", "4.0.1"],
+        &["5.0.0 *", "4.0.1"],
+        &["5.0.0 *", "?", "3.1.6"],
+        &["5.0.0 *"],
+        &["4.0.3 *", "?"],
+        &["4.0.2-rc *"],
+        &["4.0.1*"],
+        &["4.0.1.7", "4.0.0"],
+        &["4.0.1", "4.0.2"],
+    ];
+    for offered in cases {
+        let parsed: Vec<u32> = offered.iter().filter_map(|n| parse_version(n)).collect();
+        match negotiate(offered.iter().copied()) {
+            // Nothing usable answered: the headers' fallback, and only then.
+            Ok(named) if parsed.is_empty() => assert_eq!(named, HEADERS_VERSION, "{offered:?}"),
+            Ok(named) => assert!(
+                parsed.contains(&named),
+                "{offered:?} named {}, which it does not offer",
+                version_name(named)
+            ),
+            // Refused only when versions are offered and all are newer.
+            Err(_) => assert!(!parsed.is_empty() && parsed.iter().all(|&o| o > HEADERS_VERSION), "{offered:?}"),
+        }
+    }
+}
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
@@ -224,7 +362,7 @@ fn flags_with(
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
-        (transfer_with(picture, hdr_pq, 1000.0).0, HIGH_DYNAMIC_RANGE),
+        (transfer_with(picture, hdr_pq, [0.01, 1000.0]).0, HIGH_DYNAMIC_RANGE),
     ] {
         if on {
             flags |= flag;
@@ -237,27 +375,57 @@ fn flags_with(
 /// space `space` (`DXGI_COLOR_SPACE_TYPE`), is high dynamic range, with the
 /// transfer function and the luminance range (least, most, in nits) the
 /// generation is told for it. A half-float picture is linear scRGB; under
-/// HDR output (`crate::hdr`) the title's 10-bit picture is ST 2084, up to
-/// the peak it was told to tonemap for. A studio range one is not told as
-/// that: the generation has no word for its range.
+/// HDR output (`crate::hdr`) the title's 10-bit picture is ST 2084, with the
+/// display's `[min, max]` luminance range (`crate::hdr::pq_luminance_range`).
+/// A studio range one is not told as that: the generation has no word for its range.
 fn transfer(picture: DXGI_FORMAT, space: u32) -> (bool, u32, [f32; 2]) {
     transfer_with(
         picture,
         crate::hdr::active() && crate::hdr::space_is_full_pq(space),
-        crate::hdr::title_peak().clamp(1.0, 10000.0),
+        crate::hdr::pq_luminance_range(),
     )
 }
 
-fn transfer_with(picture: DXGI_FORMAT, hdr_pq: bool, peak: f32) -> (bool, u32, [f32; 2]) {
+fn transfer_with(picture: DXGI_FORMAT, hdr_pq: bool, pq_luminance: [f32; 2]) -> (bool, u32, [f32; 2]) {
     if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
         // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
         // as they are in the runtime's linear colour.
         (true, TRANSFER_SCRGB, [0.0, 80.0])
-    } else if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_pq {
-        (true, TRANSFER_PQ, [0.0, peak])
+    } else if (picture == DXGI_FORMAT_R10G10B10A2_UNORM || picture == DXGI_FORMAT_R10G10B10A2_TYPELESS) && hdr_pq {
+        (true, TRANSFER_PQ, pq_luminance)
     } else {
         (false, TRANSFER_SRGB, [0.0, 0.0])
     }
+}
+
+/// Controls the HDR10 PQ -> scRGB bridge (`LARP_FSR_FG_HDR_BRIDGE`):
+/// - `auto` (default): try direct `R10G10B10A2_UNORM` PQ context creation first,
+///   and fall back to the `fsrfg_hdr` scRGB bridge only if the provider refuses it.
+/// - `0`/`off`/`false`/`no`: direct PQ only (never bridge).
+/// - `1`/`on`/`true`/`yes`: always use the scRGB bridge for HDR10 PQ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BridgePolicy {
+    Auto,
+    Never,
+    Force,
+}
+
+fn bridge_policy() -> BridgePolicy {
+    static POLICY: std::sync::OnceLock<BridgePolicy> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let Some(v) = std::env::var_os("LARP_FSR_FG_HDR_BRIDGE") else {
+            return BridgePolicy::Auto;
+        };
+        match v.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => BridgePolicy::Auto,
+            "0" | "off" | "false" | "no" => BridgePolicy::Never,
+            "1" | "on" | "true" | "yes" => BridgePolicy::Force,
+            other => {
+                tracing::warn!(value = other, "FSR frame generation: LARP_FSR_FG_HDR_BRIDGE not recognized; using auto");
+                BridgePolicy::Auto
+            }
+        }
+    })
 }
 
 /// A frame generation context of the runtime's.
@@ -352,29 +520,31 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
-        // The provider we have answers FFX_API_RETURN_ERROR_PARAMETER for
-        // an R10G10B10A2_UNORM back buffer with HIGH_DYNAMIC_RANGE set
-        // (world load onward, under HDR10 output); it takes
-        // R16G16B16A16_FLOAT (scRGB) with that flag, as the title's own
-        // half-float picture already does. Bridge through our own
-        // scRGB surface (`crate::fsrfg_hdr`) rather than the title's PQ
-        // one, as OptiScaler's FSR frame-generation wrapper does for
-        // HDR10 swap chains (`FfxApi_Dx12_FG.cpp`).
-        let bridge = format == DXGI_FORMAT_R10G10B10A2_UNORM && flags & HIGH_DYNAMIC_RANGE != 0;
-        let real_format = if bridge { DXGI_FORMAT_R16G16B16A16_FLOAT } else { format };
-        // One creation, with the chain made anew for it: the version of the headers, the
-        // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
-        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+        let named = header_version(library)?;
+        if named != HEADERS_VERSION {
+            tracing::info!(
+                named = version_name(named),
+                headers = version_name(HEADERS_VERSION),
+                "FSR frame generation: the runtime's version is older than our headers; the context names the runtime's"
+            );
+        }
+        let can_bridge = (format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R10G10B10A2_TYPELESS)
+            && flags & HIGH_DYNAMIC_RANGE != 0;
+        let policy = bridge_policy();
+        let mut bridge = can_bridge && policy == BridgePolicy::Force;
+        // One creation, with the chain made anew for it: the negotiated version,
+        // the pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
+        let create = |pin: Option<u64>, fmt: DXGI_FORMAT| -> Result<(u32, ffx::Context), String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
             let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header }, id: pin.unwrap_or(0) };
             let after: *mut Header = if pin.is_some() { &mut over.header } else { &mut backend.header };
-            let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
+            let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: named };
             let mut desc = CreateDesc {
                 header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
                 flags,
                 display: size,
                 max_render: render,
-                format: ffx::surface_format(real_format),
+                format: ffx::surface_format(fmt),
             };
             let mut handle: ffx::Context = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
@@ -384,14 +554,36 @@ impl Context {
         };
         // AMD's runtime only: DittoSR's answers no version query.
         let pinned = if matches!(library, ffx::Library::Amd) { pinned_version(library) } else { None };
-        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
-        if pinned.is_some() && (result != OK || handle.is_null()) {
-            // The pin refused: the runtime's own pick, as without the switch.
-            tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
-            (result, handle) = create(None)?;
+        let try_create = |fmt: DXGI_FORMAT| -> Result<(u32, ffx::Context), String> {
+            let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id), fmt)?;
+            if pinned.is_some() && (result != OK || handle.is_null()) {
+                // The pin refused: the runtime's own pick, as without the switch.
+                tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
+                (result, handle) = create(None, fmt)?;
+            }
+            Ok((result, handle))
+        };
+        let initial_format = if bridge { DXGI_FORMAT_R16G16B16A16_FLOAT } else { format };
+        let (mut result, mut handle) = try_create(initial_format)?;
+        if (result != OK || handle.is_null()) && can_bridge && !bridge && policy == BridgePolicy::Auto {
+            tracing::info!(
+                result,
+                format = format.0,
+                "FSR frame generation: direct HDR10 PQ context refused; falling back to scRGB bridge (LARP_FSR_FG_HDR_BRIDGE)"
+            );
+            (result, handle) = try_create(DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+            if result == OK && !handle.is_null() {
+                bridge = true;
+            }
         }
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
+        }
+        if can_bridge {
+            tracing::info!(
+                bridge,
+                "FSR frame generation: HDR10 context mode (bridge=false: direct PQ; bridge=true: scRGB bridge)"
+            );
         }
         // (DittoSR's own context answers no version query.)
         let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
@@ -417,26 +609,62 @@ impl Context {
         // of the dispatch below, and encode its generated picture back
         // into the title's real output after.
         let bridged = if self.bridge {
-            fsrfg_hdr::textures(f.size).inspect(|(input, _)| {
-                if fsrfg_hdr::decode(list, f.picture, input) {
-                    // SAFETY: an open list; our texture, which this
-                    // module always leaves in the unordered-access
-                    // state outside this very call.
-                    unsafe {
-                        list.ResourceBarrier(&[fsrfg_hdr::barrier(
-                            input,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        )]);
-                    }
+            fsrfg_hdr::textures(f.size).and_then(|(input, output)| {
+                if !fsrfg_hdr::decode(list, f.picture, &input) {
+                    return None;
                 }
+                // SAFETY: an open list; our texture, which this
+                // module always leaves in the unordered-access
+                // state outside this very call.
+                unsafe {
+                    list.ResourceBarrier(&[fsrfg_hdr::barrier(
+                        &input,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                // When bridged to scRGB, HUDLessColor must match `backBufferFormat`
+                // (`R16G16B16A16_FLOAT`; FFX rejects format mismatches).
+                let bridged_hudless = f.hudless.and_then(|h| {
+                    // SAFETY: a live resource.
+                    let desc = unsafe { h.GetDesc() };
+                    if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM || desc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS)
+                        && [desc.Width as u32, desc.Height] == f.size
+                    {
+                        let dst = fsrfg_hdr::hudless_texture(f.size)?;
+                        if !fsrfg_hdr::decode(list, h, &dst) {
+                            return None;
+                        }
+                        // SAFETY: as above.
+                        unsafe {
+                            list.ResourceBarrier(&[fsrfg_hdr::barrier(
+                                &dst,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                        }
+                        Some(dst)
+                    } else {
+                        None
+                    }
+                });
+                Some((input, output, bridged_hudless))
             })
         } else {
             None
         };
-        let (picture, output_texture, format) = match &bridged {
-            Some((input, output)) => (input, output, DXGI_FORMAT_R16G16B16A16_FLOAT),
-            None => (f.picture, f.output, f.format),
+        let (picture, output_texture, format, hudless_resource) = match &bridged {
+            Some((input, output, bridged_hudless)) => {
+                let h = bridged_hudless.as_ref().or_else(|| {
+                    f.hudless.filter(|t| {
+                        // SAFETY: a live resource.
+                        let d = unsafe { t.GetDesc() };
+                        d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && [d.Width as u32, d.Height] == f.size
+                    })
+                });
+                (input, output, DXGI_FORMAT_R16G16B16A16_FLOAT, h)
+            }
+            None => (f.picture, f.output, f.format, f.hudless),
         };
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
@@ -447,7 +675,7 @@ impl Context {
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
             allow_async: false,
-            hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
+            hudless: hudless_resource.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
             rect,
@@ -511,18 +739,26 @@ impl Context {
         if result != OK {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
-        if let Some((input, output)) = &bridged {
-            // SAFETY: an open list; both ours, left as the dispatch above
-            // left them (the input in the shader-read state this fn put
-            // it in; the output, FidelityFX's own write, unordered
-            // access): decode them into the title's real output, then
+        if let Some((input, output, bridged_hudless)) = &bridged {
+            // SAFETY: an open list; ours, left as the dispatch above
+            // left them (the input(s) in the shader-read state this fn put
+            // them in; the output, FidelityFX's own write, unordered
+            // access): encode output into the title's real output, then
             // put each back to the state this module always keeps it in
             // between calls.
             unsafe {
-                list.ResourceBarrier(&[
+                let mut barriers = vec![
                     fsrfg_hdr::barrier(input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     fsrfg_hdr::barrier(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                ]);
+                ];
+                if let Some(h) = bridged_hudless {
+                    barriers.push(fsrfg_hdr::barrier(
+                        h,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                }
+                list.ResourceBarrier(&barriers);
             }
             fsrfg_hdr::encode(list, output, f.output);
             // SAFETY: as above: back to unordered access, as this
@@ -552,9 +788,10 @@ mod tests {
         assert_ne!(flags_with(false, false, false, DXGI_FORMAT_R10G10B10A2_UNORM, true) & HIGH_DYNAMIC_RANGE, 0);
         assert_ne!(flags_with(false, false, false, DXGI_FORMAT_R16G16B16A16_FLOAT, false) & HIGH_DYNAMIC_RANGE, 0);
 
-        assert_eq!(transfer_with(DXGI_FORMAT_R8G8B8A8_UNORM, true, 1000.0), (false, TRANSFER_SRGB, [0.0, 0.0]));
-        assert_eq!(transfer_with(DXGI_FORMAT_R10G10B10A2_UNORM, false, 1000.0), (false, TRANSFER_SRGB, [0.0, 0.0]));
-        assert_eq!(transfer_with(DXGI_FORMAT_R10G10B10A2_UNORM, true, 1000.0), (true, TRANSFER_PQ, [0.0, 1000.0]));
-        assert_eq!(transfer_with(DXGI_FORMAT_R16G16B16A16_FLOAT, false, 1000.0), (true, TRANSFER_SCRGB, [0.0, 80.0]));
+        assert_eq!(transfer_with(DXGI_FORMAT_R8G8B8A8_UNORM, true, [0.01, 1000.0]), (false, TRANSFER_SRGB, [0.0, 0.0]));
+        assert_eq!(transfer_with(DXGI_FORMAT_R10G10B10A2_UNORM, false, [0.01, 1000.0]), (false, TRANSFER_SRGB, [0.0, 0.0]));
+        assert_eq!(transfer_with(DXGI_FORMAT_R10G10B10A2_UNORM, true, [0.01, 1000.0]), (true, TRANSFER_PQ, [0.01, 1000.0]));
+        assert_eq!(transfer_with(DXGI_FORMAT_R10G10B10A2_TYPELESS, true, [0.01, 1000.0]), (true, TRANSFER_PQ, [0.01, 1000.0]));
+        assert_eq!(transfer_with(DXGI_FORMAT_R16G16B16A16_FLOAT, false, [0.01, 1000.0]), (true, TRANSFER_SCRGB, [0.0, 80.0]));
     }
 }

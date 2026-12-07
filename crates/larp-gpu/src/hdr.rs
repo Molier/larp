@@ -278,6 +278,25 @@ pub fn title_luminance() -> (f32, f32, f32) {
     (0.0, max, max)
 }
 
+/// The host output's reported minimum luminance (nits, as `f32::to_bits`),
+/// stored when [`host_output_hdr`] finds an HDR10 output (`0` if unknown).
+static HOST_MIN_LUMINANCE: AtomicU32 = AtomicU32::new(0);
+
+/// The display's `[min, max]` luminance range in nits for HDR10 PQ frame
+/// generation (`crate::fsrfg`): DXGI's reported `MinLuminance` (falling back
+/// to `0.01`) paired with the active tonemap peak ([`title_peak`], clamped to
+/// `1.0..=10000.0`).
+pub(crate) fn pq_luminance_range() -> [f32; 2] {
+    let max = title_peak().clamp(1.0, 10000.0);
+    let min = f32::from_bits(HOST_MIN_LUMINANCE.load(Ordering::Relaxed));
+    let min = if min.is_finite() && min >= 0.0 && min < max {
+        min
+    } else {
+        0.01_f32.min(max * 0.5)
+    };
+    [min, max]
+}
+
 /// The peak luminance of the first output of the host in the HDR10 colour
 /// space, if one is.
 fn host_output_hdr() -> Option<f32> {
@@ -293,13 +312,18 @@ fn host_output_hdr() -> Option<f32> {
                     adapter = a,
                     output = o,
                     colour_space = desc.ColorSpace.0,
+                    min_luminance = desc.MinLuminance,
                     max_luminance = desc.MaxLuminance,
                     max_full_frame = desc.MaxFullFrameLuminance,
                     bits = desc.BitsPerColor,
                     "HDR: a host output"
                 );
                 if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                    if desc.MinLuminance.is_finite() && desc.MinLuminance >= 0.0 {
+                        HOST_MIN_LUMINANCE.store(desc.MinLuminance.to_bits(), Ordering::Relaxed);
+                    }
                     tracing::info!(
+                        min_luminance = desc.MinLuminance,
                         max_luminance = desc.MaxLuminance,
                         "HDR: the host's output is in HDR mode (its reported peak; LARP_HDR_PEAK sets the one used)"
                     );
