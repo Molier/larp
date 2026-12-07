@@ -63,9 +63,8 @@ const fn make_version(major: u32, minor: u32, patch: u32) -> u32 {
     (major << 22) | (minor << 12) | patch
 }
 
-/// The version to name in `ffxCreateContextDescFrameGenerationVersion`: the
-/// newest frame generation the runtime offers that is not newer than our
-/// headers ([`negotiate`]).
+/// The version to name in `ffxCreateContextDescFrameGenerationVersion`
+/// ([`negotiate`] of the versions the runtime offers), or why there is none.
 ///
 /// A provider refuses a context that names a version it does not offer, with
 /// `FFX_API_RETURN_ERROR_PARAMETER`: under Proton, GE-Proton's FSR 4 driver
@@ -74,26 +73,52 @@ const fn make_version(major: u32, minor: u32, patch: u32) -> u32 {
 /// here (SDK 2.4.0: "refactoring and stability improvements"), so naming an
 /// older offered version is safe. DittoSR answers no version query and keeps
 /// our headers' version.
-fn header_version(library: ffx::Library) -> u32 {
+fn header_version(library: ffx::Library) -> Result<u32, String> {
     if library != ffx::Library::Amd {
-        return HEADERS_VERSION;
+        return Ok(HEADERS_VERSION);
     }
     let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
     negotiate(offered.iter().map(|(_, name)| name.as_str()))
 }
 
-/// Of the runtime's offered versions (newest first, named like `4.0.1 *`),
-/// the first not newer than our headers. Our headers' version when none is:
-/// the query answered nothing usable, or offers only newer versions (nothing
-/// older to name; what was named before this negotiation).
-fn negotiate<'a>(offered: impl IntoIterator<Item = &'a str>) -> u32 {
-    offered.into_iter().filter_map(parse_version).find(|&v| v <= HEADERS_VERSION).unwrap_or(HEADERS_VERSION)
+/// Of the runtime's offered versions (named like `4.0.1 *`; in any order),
+/// the newest not newer than our headers: never a version it does not offer.
+///
+/// - The query answered nothing usable (no version, or none parses): our
+///   headers' version, for providers that do not implement the query.
+/// - It offers versions, none of them ours or older: no version can be named
+///   that it supports, so there is no context (frame generation stays off,
+///   the caller says why). Names that do not parse are left out when others
+///   do: naming a version for them would be a guess.
+fn negotiate<'a>(offered: impl IntoIterator<Item = &'a str>) -> Result<u32, String> {
+    let parsed: Vec<u32> = offered.into_iter().filter_map(parse_version).collect();
+    if parsed.is_empty() {
+        return Ok(HEADERS_VERSION);
+    }
+    parsed.iter().copied().filter(|&v| v <= HEADERS_VERSION).max().ok_or_else(|| {
+        let list: Vec<String> = parsed.iter().map(|&v| version_name(v)).collect();
+        format!(
+            "the runtime offers frame generation {} only, all newer than our headers' {}; no version it supports can be named",
+            list.join(", "),
+            version_name(HEADERS_VERSION)
+        )
+    })
 }
 
-/// `"4.0.1 *"` (or `"4.0.1"`) as [`make_version`] packs it.
+/// `major.minor.patch` of a [`make_version`] value.
+fn version_name(v: u32) -> String {
+    format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3ff, v & 0xfff)
+}
+
+/// `"4.0.1 *"` (or `"4.0.1"`) as [`make_version`] packs it: exactly three
+/// numbers. `None` for anything else (`"4.0"`, `"4.0.1-rc"`, `"4.0.1*"`,
+/// `"4.0.1.7"`), so no name is read as a version the runtime does not mean.
 fn parse_version(name: &str) -> Option<u32> {
     let mut parts = name.split_whitespace().next()?.split('.').map(|p| p.parse::<u32>().ok());
-    let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0));
+    let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next()??);
+    if parts.next().is_some() {
+        return None;
+    }
     (major < 1024 && minor < 1024 && patch < 4096).then(|| make_version(major, minor, patch))
 }
 
@@ -103,6 +128,9 @@ fn versions_are_named_as_the_runtime_names_them() {
     assert_eq!(parse_version("4.0.1 *"), Some(make_version(4, 0, 1)));
     assert_eq!(parse_version("3.1.6"), Some(make_version(3, 1, 6)));
     assert_eq!(parse_version("?"), None);
+    for odd in ["4.0", "4", "4.0.2-rc", "4.0.1-beta *", "4.0.1*", "4.0.x", "4.0.1.7", ""] {
+        assert_eq!(parse_version(odd), None, "{odd:?}");
+    }
     assert!(parse_version("4.0.1 *").unwrap() < HEADERS_VERSION);
 }
 
@@ -110,17 +138,60 @@ fn versions_are_named_as_the_runtime_names_them() {
 fn the_newest_offered_version_not_newer_than_our_headers_is_named() {
     let v = make_version;
     // GE-Proton's FSR 4 driver shim: 4.0.1 only.
-    assert_eq!(negotiate(["4.0.1 *"]), v(4, 0, 1));
-    // A runtime with our headers' version, or newer and ours.
-    assert_eq!(negotiate(["4.0.2 *", "4.0.1"]), HEADERS_VERSION);
-    assert_eq!(negotiate(["5.0.0 *", "4.0.2", "4.0.1"]), HEADERS_VERSION);
-    // Newer versions offered, ours not: the newest older one, never one it does not offer.
-    assert_eq!(negotiate(["5.0.0 *", "4.0.1"]), v(4, 0, 1));
-    assert_eq!(negotiate(["5.0.0 *", "?", "3.1.6"]), v(3, 1, 6));
-    // Nothing usable, or only newer: our headers' version.
-    assert_eq!(negotiate([] as [&str; 0]), HEADERS_VERSION);
-    assert_eq!(negotiate(["?"]), HEADERS_VERSION);
-    assert_eq!(negotiate(["5.0.0 *"]), HEADERS_VERSION);
+    assert_eq!(negotiate(["4.0.1 *"]), Ok(v(4, 0, 1)));
+    // Our headers' version offered, alone or among newer ones.
+    assert_eq!(negotiate(["4.0.2 *", "4.0.1"]), Ok(HEADERS_VERSION));
+    assert_eq!(negotiate(["5.0.0 *", "4.0.2", "4.0.1"]), Ok(HEADERS_VERSION));
+    // In any order: the newest offered that is not newer than ours.
+    assert_eq!(negotiate(["4.0.1", "4.0.2"]), Ok(HEADERS_VERSION));
+    assert_eq!(negotiate(["4.0.1", "5.0.0", "4.0.0"]), Ok(v(4, 0, 1)));
+    // Newer versions offered, ours not: the newest older one offered.
+    assert_eq!(negotiate(["5.0.0 *", "4.0.1"]), Ok(v(4, 0, 1)));
+    assert_eq!(negotiate(["5.0.0 *", "?", "3.1.6"]), Ok(v(3, 1, 6)));
+    // The query answered nothing usable: our headers' version.
+    assert_eq!(negotiate([] as [&str; 0]), Ok(HEADERS_VERSION));
+    assert_eq!(negotiate(["?", ""]), Ok(HEADERS_VERSION));
+}
+
+#[test]
+fn a_runtime_offering_only_newer_versions_gets_no_unoffered_version() {
+    for offered in [&["5.0.0 *"][..], &["5.1.0 *", "5.0.0"], &["4.0.3 *", "?"]] {
+        let named = negotiate(offered.iter().copied());
+        assert!(named.is_err(), "{offered:?} named {named:?}, which it does not offer");
+        let why = named.unwrap_err();
+        assert!(why.contains(offered[0].split_whitespace().next().unwrap()) && why.contains("4.0.2"), "{why}");
+    }
+}
+
+#[test]
+fn a_named_version_is_always_one_the_runtime_offers() {
+    let cases: &[&[&str]] = &[
+        &["4.0.1 *"],
+        &["4.0.2 *", "4.0.1"],
+        &["5.0.0 *", "4.0.2", "4.0.1"],
+        &["5.0.0 *", "4.0.1"],
+        &["5.0.0 *", "?", "3.1.6"],
+        &["5.0.0 *"],
+        &["4.0.3 *", "?"],
+        &["4.0.2-rc *"],
+        &["4.0.1*"],
+        &["4.0.1.7", "4.0.0"],
+        &["4.0.1", "4.0.2"],
+    ];
+    for offered in cases {
+        let parsed: Vec<u32> = offered.iter().filter_map(|n| parse_version(n)).collect();
+        match negotiate(offered.iter().copied()) {
+            // Nothing usable answered: the headers' fallback, and only then.
+            Ok(named) if parsed.is_empty() => assert_eq!(named, HEADERS_VERSION, "{offered:?}"),
+            Ok(named) => assert!(
+                parsed.contains(&named),
+                "{offered:?} named {}, which it does not offer",
+                version_name(named)
+            ),
+            // Refused only when versions are offered and all are newer.
+            Err(_) => assert!(!parsed.is_empty() && parsed.iter().all(|&o| o > HEADERS_VERSION), "{offered:?}"),
+        }
+    }
 }
 
 /// `FfxApiBackbufferTransferFunction`.
@@ -364,11 +435,11 @@ impl Context {
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
-        let named = header_version(library);
+        let named = header_version(library)?;
         if named != HEADERS_VERSION {
             tracing::info!(
-                named = format_args!("{}.{}.{}", named >> 22, (named >> 12) & 0x3ff, named & 0xfff),
-                headers = "4.0.2",
+                named = version_name(named),
+                headers = version_name(HEADERS_VERSION),
                 "FSR frame generation: the runtime's version is older than our headers; the context names the runtime's"
             );
         }
