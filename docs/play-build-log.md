@@ -358,3 +358,14 @@ See the latest run below this line once added (filled in after staging if Bosie 
   dedicated high-priority present queue + GPU-done pacing (LARP_FG_PRESENT_QUEUE=0 off). #2301's base also brought newer upstream main.
 - Why: Oscar: FSR FG out-of-order frames (our 9131240), then UI flicker (Neon's fix refused 65% of frames); issue #2280/#1948 match.
 - Log at start: "present queue: dedicated direct queue made ... priority=high", FSR FG 2x present_queue=true. Not yet checked in world.
+
+## 2026-12-07 16:48 — play-next 3c1b00a (installed, launched)
+- Base 2fbe30f (55d4573 stack). Added:
+  - b7a946b (Gemini Neon, fg-ui-layer): the title's HDR interface layer (Pass 1, s0+8, 3840x2160 RGBA8) captured and drawn exactly
+    over every shown picture after frame generation; FG gets only the HUD-less picture. `LARP_FG_UI_LAYER` auto (on for HDR10
+    FSR/MVFG), =0 old paths. 60 s counter captured/drawn/missing/busy. Why: on 55d4573 2 of 12 screenshots had no HUD at all
+    (FSR FG's own UI reconstruction fails on generated pictures).
+  - 0fcc3c0 (Sonnet agent, finished by me): GPU settle at the title's frame reset + card-memory log lines across the reset
+    (`LARP_RESET_SETTLE=0` off). Why: quality switch mid-game -> 17.7 GB of 16.3 GB, stuck at ~5 fps (ab/upscale-switch-55d4573.log).
+    Cause (old resources alive during the rebuild) is code reasoning, unproven until a logged switch.
+- next.env: LARP_PROMPTS=xbox only (recomposite test dropped). Log at start: interface layer captured (first time).
