@@ -203,12 +203,28 @@ pub(crate) fn flags(
     picture: DXGI_FORMAT,
     space: u32,
 ) -> u32 {
+    flags_with(
+        depth_inverted,
+        vectors_jittered,
+        vectors_at_output,
+        picture,
+        crate::hdr::active() && crate::hdr::space_is_full_pq(space),
+    )
+}
+
+fn flags_with(
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    picture: DXGI_FORMAT,
+    hdr_pq: bool,
+) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
-        (transfer(picture, space).0, HIGH_DYNAMIC_RANGE),
+        (transfer_with(picture, hdr_pq, 1000.0).0, HIGH_DYNAMIC_RANGE),
     ] {
         if on {
             flags |= flag;
@@ -225,12 +241,20 @@ pub(crate) fn flags(
 /// the peak it was told to tonemap for. A studio range one is not told as
 /// that: the generation has no word for its range.
 fn transfer(picture: DXGI_FORMAT, space: u32) -> (bool, u32, [f32; 2]) {
+    transfer_with(
+        picture,
+        crate::hdr::active() && crate::hdr::space_is_full_pq(space),
+        crate::hdr::title_peak().clamp(1.0, 10000.0),
+    )
+}
+
+fn transfer_with(picture: DXGI_FORMAT, hdr_pq: bool, peak: f32) -> (bool, u32, [f32; 2]) {
     if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
         // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
         // as they are in the runtime's linear colour.
         (true, TRANSFER_SCRGB, [0.0, 80.0])
-    } else if picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::active() && crate::hdr::space_is_full_pq(space) {
-        (true, TRANSFER_PQ, [0.0, crate::hdr::title_peak().clamp(1.0, 10000.0)])
+    } else if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_pq {
+        (true, TRANSFER_PQ, [0.0, peak])
     } else {
         (false, TRANSFER_SRGB, [0.0, 0.0])
     }
@@ -512,5 +536,25 @@ impl Context {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    use super::*;
+
+    #[test]
+    fn fsrfg_hdr_flags_and_transfer_cover_sdr_pq_and_scrgb() {
+        assert_eq!(flags_with(false, false, false, DXGI_FORMAT_R8G8B8A8_UNORM, false) & HIGH_DYNAMIC_RANGE, 0);
+        assert_eq!(flags_with(false, false, false, DXGI_FORMAT_R10G10B10A2_UNORM, false) & HIGH_DYNAMIC_RANGE, 0);
+        assert_ne!(flags_with(false, false, false, DXGI_FORMAT_R10G10B10A2_UNORM, true) & HIGH_DYNAMIC_RANGE, 0);
+        assert_ne!(flags_with(false, false, false, DXGI_FORMAT_R16G16B16A16_FLOAT, false) & HIGH_DYNAMIC_RANGE, 0);
+
+        assert_eq!(transfer_with(DXGI_FORMAT_R8G8B8A8_UNORM, true, 1000.0), (false, TRANSFER_SRGB, [0.0, 0.0]));
+        assert_eq!(transfer_with(DXGI_FORMAT_R10G10B10A2_UNORM, false, 1000.0), (false, TRANSFER_SRGB, [0.0, 0.0]));
+        assert_eq!(transfer_with(DXGI_FORMAT_R10G10B10A2_UNORM, true, 1000.0), (true, TRANSFER_PQ, [0.0, 1000.0]));
+        assert_eq!(transfer_with(DXGI_FORMAT_R16G16B16A16_FLOAT, false, 1000.0), (true, TRANSFER_SCRGB, [0.0, 80.0]));
     }
 }

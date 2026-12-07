@@ -2727,6 +2727,9 @@ pub(crate) struct HostList {
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    /// The clean HDR linear scene copy this list recorded in front of
+    /// `HDR_INTERFACE_COMPOSITE` (`crate::hudless`), if not yet consumed in this list.
+    hdr_scene: std::sync::atomic::AtomicU64,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -2768,6 +2771,13 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        crate::hudless::cancel_hudless(self.take_hudless());
+        crate::hudless::cancel_hdr_scene(self.take_hdr_scene());
+    }
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -7209,6 +7219,7 @@ impl Host {
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                hdr_scene: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -10484,6 +10495,7 @@ impl Host {
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
+                crate::hudless::submitted_hdr_scene(list.take_hdr_scene());
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -11374,7 +11386,8 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
+        crate::hudless::cancel_hudless(self.take_hudless());
+        crate::hudless::cancel_hdr_scene(self.take_hdr_scene());
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -11885,6 +11898,22 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    /// A clean HDR linear scene copy was recorded into the list ahead of
+    /// `HDR_INTERFACE_COMPOSITE` (`crate::hudless`).
+    pub(crate) fn mark_hdr_scene(&self, id: u64) {
+        self.hdr_scene.store(id, Ordering::Relaxed);
+    }
+
+    /// The unconsumed HDR linear scene copy this list recorded, if any.
+    pub(crate) fn hdr_scene(&self) -> u64 {
+        self.hdr_scene.load(Ordering::Relaxed)
+    }
+
+    /// As [`HostList::hdr_scene`], taken.
+    pub(crate) fn take_hdr_scene(&self) -> u64 {
+        self.hdr_scene.swap(0, Ordering::Relaxed)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
