@@ -1602,6 +1602,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Bytes the card budget asked the streamed-texture heaps to free at
+    /// that look. Every keep in the frame applies this to the current heap.
+    budget_asked: u64,
 }
 
 impl Store {
@@ -1696,6 +1699,10 @@ impl Store {
         );
     }
 
+    /// [`Store::trim`] with the frame, the host's submissions and the
+    /// sources passed in: the card is read once a frame, but the ceiling
+    /// and the headroom it asks for are applied on every trim of that
+    /// frame (a frame can release tens of textures after the first).
     fn trim_with(
         &mut self,
         frame: u64,
@@ -1708,25 +1715,24 @@ impl Store {
         if self.kept.is_empty() {
             return;
         }
-        if self.looked == Some(frame) {
-            self.trim_to_limit(frame, started);
-            return;
+        if self.looked != Some(frame) {
+            self.looked = Some(frame);
+            self.going.retain(|&(s, at, _)| finished < s || frame < at + GOING_FRAMES);
+            if let Some(f) = figures() {
+                self.limit = kept_limit(Some(f.target()), cap);
+                self.budget_asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+            } else {
+                premise(KEPT_NO_BUDGET, || {
+                    "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
+                        .into()
+                });
+                self.limit = kept_limit(None, cap);
+                self.budget_asked = 0;
+            }
         }
-        self.looked = Some(frame);
-        self.going.retain(|&(s, at, _)| finished < s || frame < at + GOING_FRAMES);
-        let Some(f) = figures() else {
-            premise(KEPT_NO_BUDGET, || {
-                "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
-                    .into()
-            });
-            self.limit = kept_limit(None, cap);
-            self.trim_to_limit(frame, started);
-            return;
-        };
-        self.limit = kept_limit(Some(f.target()), cap);
         self.trim_to_limit(frame, started);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = self.budget_asked;
         if asked == 0 {
             return;
         }
@@ -1762,6 +1768,8 @@ impl Store {
     fn empty_at(&mut self, frame: u64, started: u64) {
         self.limit = 0;
         self.trim_to_limit(frame, started);
+        self.looked = None;
+        self.budget_asked = 0;
     }
 
     /// The least recently kept texture leaves the store (counted): its
@@ -1889,15 +1897,29 @@ mod kept_cap_tests {
         assert_eq!(store.kept.len(), 3);
         assert_eq!(store.kept_bytes, 448 << 20);
 
-        // Frame reset empties every kept entry while leaving active (shown)
-        // entries intact and tracking the dropped bytes in `going`.
+        // A trim has already looked at the card in this frame, as it commonly
+        // has when a settings reset arrives between submissions.
         let reset_frame = 10;
         let reset_started = 5;
+        let ample = Figures { budget: 8 << 30, system: 8 << 30, used: 2 << 30 };
+        store.trim_with(
+            reset_frame,
+            reset_started,
+            reset_started,
+            || Some(ample),
+            None,
+            || Some([1024 << 20, 448 << 20]),
+        );
+        assert_eq!(store.looked, Some(reset_frame));
+
+        // Frame reset empties every kept entry while leaving active (shown)
+        // entries intact and tracking the dropped bytes in `going`.
         store.empty_at(reset_frame, reset_started);
 
         assert!(store.kept.is_empty());
         assert_eq!(store.kept_bytes, 0);
         assert_eq!(store.limit, 0);
+        assert_eq!(store.looked, None, "the next keep must refresh the budget even in this frame");
         assert!(kept_a.upgrade().is_none(), "kept entry A must be released");
         assert!(kept_b.upgrade().is_none(), "kept entry B must be released");
         assert!(kept_c.upgrade().is_none(), "kept entry C must be released");
@@ -1915,7 +1937,6 @@ mod kept_cap_tests {
 
         // Re-populate one small kept texture so subsequent trims run their
         // `going.retain(...)` pass under comfortable card headroom.
-        let ample = Figures { budget: 8 << 30, system: 8 << 30, used: 2 << 30 };
         let _kept_d = insert_kept(&mut store, test_name(4), 16 << 20);
 
         // Submission finished, but still inside the GOING_FRAMES linger window:
@@ -2021,6 +2042,43 @@ mod kept_cap_tests {
         assert!(c.upgrade().is_none(), "C evicts once earlier drops retire and pressure persists");
         assert!(store.kept.is_empty());
         assert_eq!(store.kept_bytes, 0);
+    }
+
+    #[test]
+    fn later_keep_in_the_same_frame_still_applies_the_card_budget() {
+        let mut store = Store::default();
+        let oldest = insert_kept(&mut store, test_name(20), 256 << 20);
+
+        // 8 GiB budget: target = 7680 MiB and reserve = 512 MiB, so the
+        // 7580 MiB use asks this heap to keep 412 MiB free. Its first keep
+        // leaves 512 MiB free and therefore stays cached.
+        let budget = 8 << 30;
+        let tight = Figures { budget, system: budget, used: 7580 << 20 };
+        store.trim_with(7, 1, 1, || Some(tight), None, || Some([1024 << 20, 512 << 20]));
+        assert!(oldest.upgrade().is_some());
+
+        // A later release in the same frame consumes another 256 MiB. The
+        // card figures stay cached, but the current heap is checked again;
+        // the oldest texture must leave to restore the requested headroom.
+        let newest = insert_kept(&mut store, test_name(21), 256 << 20);
+        store.trim_with(
+            7,
+            2,
+            1,
+            || panic!("card figures must only be read once per frame"),
+            None,
+            || Some([1024 << 20, 768 << 20]),
+        );
+        assert!(
+            oldest.upgrade().is_none(),
+            "the oldest keep must be evicted on the later same-frame trim"
+        );
+        assert!(
+            newest.upgrade().is_some(),
+            "only enough must be evicted to restore the card-budget headroom"
+        );
+        assert_eq!(store.kept.len(), 1);
+        assert_eq!(store.kept_bytes, 256 << 20);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
