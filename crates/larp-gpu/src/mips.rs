@@ -159,11 +159,22 @@
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
 //! reserve, which the next textures take. With the use past the target
-//! from other pools that asks for more free space than the reserve, down
-//! to nothing kept: a heap all of whose textures went is given back to the
-//! system by the allocator. The measure is the heaps' free space and not
-//! the system's figure alone, because a dropped texture's piece goes back
-//! to its heap and the heap stays while a texture is in it: the memory in
+//! from other pools, that asks for more free space than dropping can give,
+//! and the store went down to nothing kept at every frame (a long play run:
+//! the use 1.0 to 1.4 GB past the target for two hours, kept textures made
+//! and uploaded again each frame). So the ask is capped at the reserve
+//! (`crate::cardmem` `Figures::trim_asked`; `LARP_TRIM_CAP=1`; off by default,
+//! the whole overshoot): the heaps are held at the reserve's free space and
+//! the rest stays kept. Where even the reserve is more than the heaps'
+//! free space and every kept texture together, emptying the store still
+//! falls short of it (the forced bench at a budget of 8704: about 420 MB
+//! free against 544), so the store is kept then and dropped only to hold a
+//! floor of free space, the reserve less the kept limit (`trim_goal`,
+//! `trim_floor`; `LARP_TRIM_V2=1`; off by default, the emptying). A heap all of
+//! whose textures went is given back to the system by the allocator. The
+//! measure is the heaps' free space and not the system's figure alone,
+//! because a dropped texture's piece goes back to its heap and the heap
+//! stays while a texture is in it: the memory in
 //! use does not fall at once, and dropping while it is above a limit
 //! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
 //! textures went in six seconds with the use unchanged, and nothing was
@@ -1572,6 +1583,54 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// How many of the last dropped names [`Dropped`] remembers: at the long
+/// play run's worst churn (270,000 drops a minute) about half a minute of
+/// drops, at its usual (30,000) about four minutes. 12-byte names: a few MB.
+const DROPPED_REMEMBERED: usize = 1 << 17;
+
+/// The names of the last [`DROPPED_REMEMBERED`] kept textures dropped, to
+/// tell a texture made again after its drop from one made the first time
+/// (`crate::cardmem::MADE_AGAIN`). A name found is forgotten (counted once
+/// per drop).
+#[derive(Default)]
+struct Dropped {
+    /// By name, the number of its last drop.
+    at: HashMap<Name, u64>,
+    /// The drops in order, oldest first (a name taken since is still here
+    /// until it is the oldest).
+    order: VecDeque<(u64, Name)>,
+    count: u64,
+}
+
+impl Dropped {
+    fn push(&mut self, name: Name) {
+        self.count += 1;
+        self.at.insert(name, self.count);
+        self.order.push_back((self.count, name));
+        while self.order.len() > DROPPED_REMEMBERED {
+            let Some((count, old)) = self.order.pop_front() else { break };
+            if self.at.get(&old) == Some(&count) {
+                self.at.remove(&old);
+            }
+        }
+    }
+
+    /// Whether `name` was among the last drops (then forgotten).
+    fn take(&mut self, name: Name) -> bool {
+        self.at.remove(&name).is_some()
+    }
+}
+
+/// Drops kept textures with `drop` (their bytes; none: nothing kept) until
+/// `free` is `asked`: whether it got there.
+fn make_free(mut free: u64, asked: u64, mut drop: impl FnMut() -> Option<u64>) -> bool {
+    while free < asked {
+        let Some(bytes) = drop() else { return false };
+        free += bytes;
+    }
+    true
+}
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -1602,6 +1661,8 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// The names dropped last ([`Dropped`]).
+    dropped: Dropped,
 }
 
 impl Store {
@@ -1611,6 +1672,10 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            crate::cardmem::add(crate::cardmem::NOT_FOUND, 1);
+            if self.dropped.take(name) {
+                crate::cardmem::add(crate::cardmem::MADE_AGAIN, 1);
+            }
             return None;
         };
         if s.key != *key {
@@ -1619,16 +1684,19 @@ impl Store {
                 format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
             });
             add(NOT_FOUND, 1);
+            crate::cardmem::add(crate::cardmem::NOT_FOUND, 1);
             return None;
         }
         if s.hosted.unmade() {
             add(NOT_FOUND, 1);
+            crate::cardmem::add(crate::cardmem::NOT_FOUND, 1);
             return None;
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_FOUND, 1);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -1706,15 +1774,19 @@ impl Store {
         self.limit = kept_limit(Some(f.target()), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = f.trim_asked(crate::cardmem::trim_capped());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+        let free = heaps.saturating_sub(taken) + going;
+        let floor = trim_floor(asked, f.reserve(), self.limit);
+        let (goal, in_reach) = trim_goal(free, self.kept_bytes, asked, floor, crate::cardmem::trim_v2());
+        if !in_reach {
+            crate::cardmem::add(crate::cardmem::OUT_OF_REACH, 1);
+        }
+        if !make_free(free, goal, || self.drop_oldest(frame)) {
+            crate::cardmem::add(crate::cardmem::TRIM_SHORT, 1);
         }
     }
 
@@ -1732,6 +1804,7 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        self.dropped.push(name);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -1739,6 +1812,50 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// The free space the trim drops kept textures to (`Store::trim`), with
+/// `free` the heaps' free space (the bytes dropped and maybe not gone yet
+/// counted), `kept` the kept textures' bytes, `asked` the trim's ask and
+/// `floor` its floor ([`trim_floor`]); and whether the ask is in reach:
+/// `free + kept >= asked`.
+///
+/// In reach, the goal is the ask, as before. Out of reach, dropping the
+/// whole store does not get the heaps to the ask either: a dropped texture
+/// only frees its piece, and what holds the heaps' space is textures in
+/// use. The v1 trim emptied the store there at every look all the same
+/// (the forced bench at `--card-budget 8704`: about 420 MB free against an
+/// ask of 544, the store at 0 MB, the trim short on 83% of looks and 95% of
+/// the textures not found made again after their drop). With `v2`
+/// (`LARP_TRIM_V2=1`, off by default) the goal there is the floor: the store
+/// is kept while the heaps hold the floor's free space, and dropped only
+/// as far as the floor needs. The store grows back into reach as the title
+/// lets textures go, and the ask holds again from then.
+///
+/// So at the same look v2 never drops more than v1, drops the same where
+/// v1 reaches its ask, and less only where v1 emptied the store and still
+/// fell short of it.
+fn trim_goal(free: u64, kept: u64, asked: u64, floor: u64, v2: bool) -> (u64, bool) {
+    let in_reach = free.saturating_add(kept) >= asked;
+    if in_reach || !v2 { (asked, in_reach) } else { (floor.min(asked), false) }
+}
+
+/// The trim's floor for an ask of `asked` with the budget's `reserve` and
+/// the kept textures' `limit` ([`trim_goal`]): the reserve (or the ask, if
+/// less) less the limit, so that the store never holds more of the room the
+/// reserve is for than it may hold at all; at least one heap ([`BLOCK`]:
+/// with a limit past the reserve, `LARP_KEPT_MIPS_MB`), at most the ask.
+/// `--card-budget 8704`: 544 - 340 = 204 MB; 9216: 576 - 360 = 216 MB.
+///
+/// [`BLOCK`]: crate::texheap::BLOCK
+fn trim_floor(asked: u64, reserve: u64, limit: u64) -> u64 {
+    asked.min(reserve).saturating_sub(limit).max(crate::texheap::BLOCK).min(asked)
+}
+
+/// The trim's floor at `f` (the budget's line, `crate::cardmem`).
+pub(crate) fn trim_floor_now(f: &crate::cardmem::Figures) -> u64 {
+    let asked = f.trim_asked(crate::cardmem::trim_capped());
+    trim_floor(asked, f.reserve(), kept_limit(Some(f.target()), kept_cap()))
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
@@ -1767,6 +1884,176 @@ fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::{DROPPED_REMEMBERED, Dropped, Name, kept_limit, make_free, trim_floor, trim_goal};
+
+    const MB: u64 = 1 << 20;
+
+    fn name(i: u32) -> Name {
+        Name { path: i, index: 7, first: 0 }
+    }
+
+    /// Over the target with less free space in the heaps than the ask: the
+    /// old ask empties the store, the capped one (the reserve, which the free
+    /// space already meets) drops nothing.
+    #[test]
+    fn over_the_target_the_capped_ask_keeps_the_store() {
+        let f = crate::cardmem::Figures { budget: 8704 * MB, system: 10000 * MB, used: 9460 * MB };
+        let free = 800 * MB; // the long run's heaps: 0.6-1.5 GB free
+        let mut kept: Vec<u64> = vec![2 * MB; 180]; // 360 MB kept
+        let reached = make_free(free, f.trim_asked(true), || kept.pop());
+        assert!(reached);
+        assert_eq!(kept.len(), 180);
+        let reached = make_free(free, f.trim_asked(false), || kept.pop());
+        assert!(!reached);
+        assert!(kept.is_empty());
+    }
+
+    /// With less free space than the reserve, the capped ask drops only
+    /// until the reserve is free.
+    #[test]
+    fn under_the_reserve_the_capped_ask_drops_to_it() {
+        let f = crate::cardmem::Figures { budget: 8704 * MB, system: 10000 * MB, used: 9460 * MB };
+        let mut kept: Vec<u64> = vec![2 * MB; 180];
+        assert!(make_free(500 * MB, f.trim_asked(true), || kept.pop()));
+        assert_eq!(kept.len(), 180 - 22); // 500 + 22 * 2 = 544
+    }
+
+    /// `n` kept textures of 2 MB: the trim's goal at `free` with `asked`
+    /// and `floor`, `v2` or not; the textures dropped, whether the goal was
+    /// reached, and whether the ask was in reach.
+    fn trim(free: u64, n: usize, asked: u64, floor: u64, v2: bool) -> (usize, bool, bool) {
+        let mut kept: Vec<u64> = vec![2 * MB; n];
+        let (goal, in_reach) = trim_goal(free, n as u64 * 2 * MB, asked, floor, v2);
+        let reached = make_free(free, goal, || kept.pop());
+        (n - kept.len(), reached, in_reach)
+    }
+
+    /// The three states measured (bench/trimcap1.md, triage
+    /// cardmem-growth-20261208): the figures each budget gives.
+    fn at(budget: u64, used: u64) -> (u64, u64) {
+        let f = crate::cardmem::Figures { budget: budget * MB, system: 10000 * MB, used: used * MB };
+        let asked = f.trim_asked(true);
+        (asked, trim_floor(asked, f.reserve(), kept_limit(Some(f.target()), None)))
+    }
+
+    #[test]
+    fn the_floor_is_the_reserve_less_the_kept_limit() {
+        assert_eq!(at(8704, 8443), (544 * MB, 204 * MB));
+        assert_eq!(at(9216, 8668), (576 * MB, 216 * MB));
+        // A kept limit past the reserve (LARP_KEPT_MIPS_MB): one heap.
+        assert_eq!(trim_floor(544 * MB, 544 * MB, 1024 * MB), 64 * MB);
+        // Under the target the ask is less than the reserve: the ask less
+        // the limit, at least one heap, never more than the ask.
+        assert_eq!(trim_floor(500 * MB, 576 * MB, 360 * MB), 140 * MB);
+        assert_eq!(trim_floor(300 * MB, 576 * MB, 360 * MB), 64 * MB);
+        assert_eq!(trim_floor(30 * MB, 576 * MB, 360 * MB), 30 * MB);
+        assert_eq!(trim_floor(0, 576 * MB, 360 * MB), 0);
+    }
+
+    /// The forced bench at 8704: about 420 MB free against an ask of 544.
+    /// With 120 MB kept the ask is out of reach: v1 empties the store and
+    /// falls short, v2 keeps it (the free space is over the floor).
+    #[test]
+    fn out_of_reach_v2_keeps_the_store_v1_empties_it() {
+        let (asked, floor) = at(8704, 8443);
+        assert_eq!(trim(420 * MB, 60, asked, floor, false), (60, false, false));
+        assert_eq!(trim(420 * MB, 60, asked, floor, true), (0, true, false));
+    }
+
+    /// In reach (420 MB free and 140 MB kept against 544), v2 is v1: both
+    /// drop the 124 MB the ask needs and keep the rest.
+    #[test]
+    fn in_reach_v2_is_v1() {
+        let (asked, floor) = at(8704, 8443);
+        assert_eq!(trim(420 * MB, 70, asked, floor, false), (62, true, true));
+        assert_eq!(trim(420 * MB, 70, asked, floor, true), (62, true, true));
+    }
+
+    /// Out of reach with less free space than the floor: v2 drops only up
+    /// to the floor (150 + 27 * 2 = 204), and empties the store short of it
+    /// where even that cannot be met.
+    #[test]
+    fn out_of_reach_v2_drops_to_the_floor() {
+        let (asked, floor) = at(8704, 8443);
+        assert_eq!(trim(150 * MB, 100, asked, floor, true), (27, true, false));
+        assert_eq!(trim(150 * MB, 100, asked, floor, false), (100, false, false));
+        assert_eq!(trim(150 * MB, 20, asked, floor, true), (20, false, false));
+    }
+
+    /// The normal budget (9216): at 560 MB free against 576, a store of
+    /// 10 MB is out of reach (v2 keeps it); one of 100 MB is in reach (both
+    /// drop 16 MB). In play (0.6-1.5 GB free) nothing is dropped either way.
+    #[test]
+    fn at_the_normal_budget_and_in_play() {
+        let (asked, floor) = at(9216, 8668);
+        assert_eq!(trim(560 * MB, 5, asked, floor, false), (5, false, false));
+        assert_eq!(trim(560 * MB, 5, asked, floor, true), (0, true, false));
+        assert_eq!(trim(560 * MB, 50, asked, floor, false), (8, true, true));
+        assert_eq!(trim(560 * MB, 50, asked, floor, true), (8, true, true));
+        assert_eq!(trim(600 * MB, 180, asked, floor, false), (0, true, true));
+        assert_eq!(trim(600 * MB, 180, asked, floor, true), (0, true, true));
+    }
+
+    /// At the same look v2 never drops more than v1, and drops the same
+    /// where the ask is in reach.
+    #[test]
+    fn v2_never_drops_more_than_v1() {
+        for asked in [0, 64, 200, 544, 576, 1844] {
+            for free in [0, 50, 150, 204, 300, 420, 543, 544, 700, 2000] {
+                for n in [0, 1, 10, 62, 63, 100, 170, 180] {
+                    let floor = trim_floor(asked * MB, 544 * MB, 340 * MB);
+                    let v1 = trim(free * MB, n, asked * MB, floor, false);
+                    let v2 = trim(free * MB, n, asked * MB, floor, true);
+                    assert!(v2.0 <= v1.0, "asked {asked} free {free} kept {n}: {v2:?} vs {v1:?}");
+                    assert_eq!(v1.2, v2.2);
+                    if v1.2 {
+                        assert_eq!(v1, v2, "asked {asked} free {free} kept {n}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dropped_name_found_again_counts_once() {
+        let mut d = Dropped::default();
+        d.push(name(1));
+        d.push(name(2));
+        assert!(d.take(name(1)));
+        assert!(!d.take(name(1)));
+        assert!(!d.take(name(3)));
+        // Dropped twice, then taken: once.
+        d.push(name(2));
+        assert!(d.take(name(2)));
+        assert!(!d.take(name(2)));
+    }
+
+    #[test]
+    fn the_dropped_names_are_bounded_oldest_forgotten_first() {
+        let mut d = Dropped::default();
+        let n = DROPPED_REMEMBERED as u32;
+        for i in 0..n + 10 {
+            d.push(name(i));
+        }
+        assert_eq!(d.order.len(), DROPPED_REMEMBERED);
+        assert_eq!(d.at.len(), DROPPED_REMEMBERED);
+        assert!(!d.take(name(9)));
+        assert!(d.take(name(10)));
+        assert!(d.take(name(n + 9)));
+        // A name dropped again stays remembered past its first drop's turn.
+        let mut d = Dropped::default();
+        d.push(name(0));
+        for i in 1..n {
+            d.push(name(i));
+        }
+        d.push(name(0));
+        d.push(name(n));
+        assert!(d.take(name(0)));
+    }
 }
 
 #[cfg(test)]
@@ -2759,7 +3046,7 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        f.trim_asked(crate::cardmem::trim_capped()) >> 20
                     )
                 });
                 format!(
