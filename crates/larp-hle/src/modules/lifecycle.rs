@@ -285,6 +285,39 @@ fn hook(hwnd: HWND) {
     }
     super::theme::apply(hwnd);
     detach_ime(hwnd);
+    #[cfg(feature = "pgo-gen")]
+    start_pgo_stop_watcher();
+}
+
+/// Ported from LarpCeption (bbf09fd, author REA): under the opt-in `pgo-gen`
+/// feature, watches `LARP_PGO_STOP_FILE` and triggers a clean `end_title()`
+/// once the file appears, so a profiling run can be stopped cleanly instead
+/// of being killed, letting the PGO flush below actually run.
+#[cfg(feature = "pgo-gen")]
+fn start_pgo_stop_watcher() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let Ok(path) = std::env::var("LARP_PGO_STOP_FILE") else {
+            return;
+        };
+        let path = path.trim().to_owned();
+        if path.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("pgo-stop-watch".into())
+            .spawn(move || {
+                let p = std::path::Path::new(&path);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if p.exists() {
+                        tracing::info!(path = %path, "PGO: stop file detected, triggering clean end_title()");
+                        end_title("pgo stop file", Box::new(|| {}));
+                        break;
+                    }
+                }
+            });
+    });
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
@@ -468,6 +501,19 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // Ported from LarpCeption (26c538e, author REA): under the opt-in
+    // `pgo-gen` feature, flush the LLVM PGO profile counters before the
+    // hard TerminateProcess below, so `-Cprofile-generate` runs keep their
+    // `.profraw` data instead of losing it to the console-style hard exit.
+    #[cfg(feature = "pgo-gen")]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: linked by `-Cprofile-generate` (compiler-rt profile runtime).
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "PGO: flushed LLVM profile before TerminateProcess");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
