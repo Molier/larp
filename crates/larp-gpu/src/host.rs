@@ -1676,12 +1676,22 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
+                // BELOW_NORMAL by default. `LARP_REAPER_NORMAL_PRIORITY=1`
+                // keeps it at normal priority: at BELOW_NORMAL the reaper can
+                // starve under heavy subrender worker load, filling its
+                // bounded (64-entry) queue and forcing inline COM drops on
+                // recording/submit threads instead.
+                //
+                // Ported from larpalpatin/LarpCeption commit `009337a`
+                // ("perf(gpu): port Lowtide normal-priority reaper...").
                 #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                if std::env::var("LARP_REAPER_NORMAL_PRIORITY").ok().as_deref() != Some("1") {
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
                 }
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
