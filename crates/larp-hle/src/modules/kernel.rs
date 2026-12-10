@@ -323,6 +323,11 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        // Suggested by Kal0s-design: the title can end itself this way
+        // without ever reaching lifecycle::end(), which would otherwise
+        // lose a `pgo-gen` run's profile.
+        #[cfg(feature = "pgo-gen")]
+        super::lifecycle::flush_pgo_profile();
     }
     host::terminate_process(process, code)
 }

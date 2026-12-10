@@ -496,24 +496,32 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Ported from LarpCeption (26c538e, author REA): under the opt-in
+/// `pgo-gen` feature, flushes the LLVM PGO profile counters before any hard
+/// `TerminateProcess` of the current process, so `-Cprofile-generate` runs
+/// keep their `.profraw` data instead of losing it to a console-style hard
+/// exit. Idempotent: only the first call actually flushes.
+#[cfg(feature = "pgo-gen")]
+pub(crate) fn flush_pgo_profile() {
+    static FLUSHED: AtomicBool = AtomicBool::new(false);
+    if FLUSHED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    // SAFETY: linked by `-Cprofile-generate` (compiler-rt profile runtime).
+    let rc = unsafe { __llvm_profile_write_file() };
+    tracing::info!(rc, "PGO: flushed LLVM profile before TerminateProcess");
+}
+
 fn end() {
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
-    // Ported from LarpCeption (26c538e, author REA): under the opt-in
-    // `pgo-gen` feature, flush the LLVM PGO profile counters before the
-    // hard TerminateProcess below, so `-Cprofile-generate` runs keep their
-    // `.profraw` data instead of losing it to the console-style hard exit.
     #[cfg(feature = "pgo-gen")]
-    {
-        unsafe extern "C" {
-            fn __llvm_profile_write_file() -> i32;
-        }
-        // SAFETY: linked by `-Cprofile-generate` (compiler-rt profile runtime).
-        let rc = unsafe { __llvm_profile_write_file() };
-        tracing::info!(rc, "PGO: flushed LLVM profile before TerminateProcess");
-    }
+    flush_pgo_profile();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
